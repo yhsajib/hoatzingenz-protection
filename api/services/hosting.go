@@ -50,6 +50,14 @@ func ValidDomain(d string) bool {
 
 func SiteRootDir(domain string) string { return filepath.Join(WebRootBase(), domain) }
 
+// SitePublicURL returns the direct website URL, using https only when a real SSL cert exists.
+func SitePublicURL(domain string) string {
+	if _, err := os.Stat("/etc/letsencrypt/live/" + domain + "/fullchain.pem"); err == nil {
+		return "https://" + domain + "/"
+	}
+	return "http://" + domain + "/"
+}
+
 // ValidIdent validates database / user identifiers.
 func ValidIdent(s string) bool { return identRe.MatchString(s) }
 
@@ -163,8 +171,12 @@ func (v *VHostAutomationEngine) MySQLCreate(name, user, pass string) error {
 	q := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; "+
 		"CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; "+
 		"ALTER USER '%s'@'localhost' IDENTIFIED BY '%s'; "+
-		"GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'localhost'; FLUSH PRIVILEGES;",
-		name, user, sqlStr(pass), user, sqlStr(pass), name, user)
+		"GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'localhost'; "+
+		"CREATE USER IF NOT EXISTS '%s'@'127.0.0.1' IDENTIFIED BY '%s'; "+
+		"ALTER USER '%s'@'127.0.0.1' IDENTIFIED BY '%s'; "+
+		"GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'127.0.0.1'; FLUSH PRIVILEGES;",
+		name, user, sqlStr(pass), user, sqlStr(pass), name, user,
+		user, sqlStr(pass), user, sqlStr(pass), name, user)
 	_, err := v.mysql(q)
 	return err
 }
@@ -399,29 +411,82 @@ func (v *VHostAutomationEngine) Provision(site *models.Website) ([]string, error
 	}
 
 	site.DocumentRoot = SiteRootDir(site.DomainName)
-	site.PreviewURL = "/sites/" + site.DomainName + "/"
+	site.PreviewURL = SitePublicURL(site.DomainName)
 	if site.PHPVersion == "" {
 		site.PHPVersion = "8.3"
 	}
-	if site.DBHost == "" {
-		site.DBHost = "localhost"
+	dbEngine := strings.ToLower(strings.TrimSpace(site.DBEngine))
+	dbMode := strings.ToLower(strings.TrimSpace(site.DBMode))
+	if dbEngine == "" && (site.SiteType == "wordpress" || site.SiteType == "laravel") {
+		dbEngine = "mysql"
+		site.DBEngine = dbEngine
 	}
-	if needsPHP(site.SiteType) && site.SiteType != "php" {
-		if site.DBName == "" {
+	if dbMode == "" {
+		if dbEngine == "none" {
+			dbMode = "none"
+		} else {
+			dbMode = "new"
+		}
+		site.DBMode = dbMode
+	}
+	if site.DBHost == "" {
+		site.DBHost = "127.0.0.1"
+	}
+	if site.DBPort == 0 {
+		switch dbEngine {
+		case "pgsql", "postgresql", "postgres":
+			site.DBPort = 5432
+		case "sqlite", "none":
+			site.DBPort = 0
+		default:
+			site.DBPort = 3306
+		}
+	}
+
+	skipDBProvision := dbMode == "none" || dbEngine == "none"
+	dbUserMode := strings.ToLower(strings.TrimSpace(site.DBUserMode))
+	if dbUserMode == "" {
+		if dbMode == "existing" {
+			dbUserMode = "existing"
+		} else {
+			dbUserMode = "new"
+		}
+		site.DBUserMode = dbUserMode
+	}
+	dbUserHost := strings.TrimSpace(site.DBUserHost)
+	if dbUserHost == "" {
+		dbUserHost = "localhost"
+	}
+	if dbEngine == "pgsql" || dbEngine == "postgresql" || dbEngine == "postgres" {
+		dbUserHost = "localhost"
+	}
+	site.DBUserHost = dbUserHost
+
+	privSlice, privCanon, privErr := NormalizePrivileges(site.DBPrivileges)
+	if privErr != nil {
+		privSlice = []string{"ALL PRIVILEGES"}
+		privCanon = "ALL PRIVILEGES"
+	}
+	site.DBPrivileges = privCanon
+
+	if needsPHP(site.SiteType) && site.SiteType != "php" && !skipDBProvision && dbEngine != "sqlite" {
+		if dbMode != "existing" && site.DBName == "" {
 			site.DBName = "db_" + strings.ReplaceAll(strings.ReplaceAll(site.DomainName, ".", "_"), "-", "_")
 			if len(site.DBName) > 32 {
 				site.DBName = site.DBName[:32]
 			}
 		}
-		if site.DBUser == "" {
-			site.DBUser = site.DBName
-			if len(site.DBUser) > 28 {
-				site.DBUser = site.DBUser[:28]
+		if dbUserMode != "existing" {
+			if site.DBUser == "" {
+				site.DBUser = site.DBName
+				if len(site.DBUser) > 28 {
+					site.DBUser = site.DBUser[:28]
+				}
+				site.DBUser += "_u"
 			}
-			site.DBUser += "_u"
-		}
-		if site.DBPass == "" {
-			site.DBPass = RandomString(24)
+			if site.DBPass == "" {
+				site.DBPass = RandomString(24)
+			}
 		}
 	}
 
@@ -434,81 +499,123 @@ func (v *VHostAutomationEngine) Provision(site *models.Website) ([]string, error
 
 	AddLocalHostsEntry(site.DomainName)
 
-	if site.DBName != "" && (site.SiteType == "wordpress" || site.SiteType == "laravel") {
-		if err := v.MySQLCreate(site.DBName, site.DBUser, site.DBPass); err != nil {
-			logf("Database setup note: %v", err)
-		} else {
-			logf("Created MySQL database %s with user %s", site.DBName, site.DBUser)
+	provisionSiteDB := func() error {
+		if skipDBProvision || (site.SiteType != "wordpress" && site.SiteType != "laravel") {
+			return nil
 		}
+		switch dbEngine {
+		case "sqlite":
+			if dbMode == "existing" {
+				logf("Linked existing SQLite database %s", site.DBName)
+				return nil
+			}
+			dbDir := filepath.Join(site.DocumentRoot, "database")
+			_ = os.MkdirAll(dbDir, 0755)
+			sqliteFile := filepath.Join(dbDir, "database.sqlite")
+			if site.DBName == "" || !strings.Contains(site.DBName, "/") {
+				site.DBName = filepath.ToSlash(sqliteFile)
+			}
+			if _, err := os.Stat(sqliteFile); os.IsNotExist(err) {
+				if err := os.WriteFile(sqliteFile, []byte{}, 0664); err != nil {
+					return err
+				}
+			}
+			logf("Initialized SQLite database file %s", sqliteFile)
+			return nil
+
+		case "pgsql", "postgresql", "postgres":
+			if site.DBName == "" {
+				return nil
+			}
+			if dbMode != "existing" {
+				if err := v.PostgresCreateDatabaseOnly(site.DBName); err != nil {
+					return err
+				}
+				logf("Created PostgreSQL database %s", site.DBName)
+			}
+			if site.DBUser != "" {
+				if dbUserMode != "existing" {
+					if err := v.PostgresCreateUser(site.DBUser, site.DBPass); err != nil {
+						return err
+					}
+					logf("Created PostgreSQL user %s", site.DBUser)
+				}
+				if err := v.PostgresGrant(site.DBName, site.DBUser, privSlice); err != nil {
+					return err
+				}
+				logf("Granted %s on PostgreSQL DB %s to %s", privCanon, site.DBName, site.DBUser)
+			}
+			return nil
+
+		default:
+			if site.DBName == "" {
+				return nil
+			}
+			if dbMode != "existing" {
+				if err := v.MySQLCreateDatabaseOnly(site.DBName); err != nil {
+					return err
+				}
+				logf("Created MySQL/MariaDB database %s", site.DBName)
+			}
+			if site.DBUser != "" {
+				if dbUserMode != "existing" {
+					if err := v.MySQLCreateUser(site.DBUser, site.DBPass, dbUserHost); err != nil {
+						return err
+					}
+					logf("Created MySQL/MariaDB user '%s'@'%s'", site.DBUser, dbUserHost)
+				}
+				if err := v.MySQLGrant(site.DBName, site.DBUser, dbUserHost, privSlice); err != nil {
+					return err
+				}
+				logf("Granted %s on MySQL/MariaDB DB %s to '%s'@'%s'", privCanon, site.DBName, site.DBUser, dbUserHost)
+			}
+			return nil
+		}
+	}
+
+	if !skipDBProvision && (site.SiteType == "wordpress" || site.SiteType == "laravel") {
+		if err := provisionSiteDB(); err != nil {
+			logf("Database setup note: %v", err)
+		}
+	} else if dbMode == "none" || dbEngine == "none" {
+		logf("Database provisioning skipped (No Database mode)")
 	}
 
 	switch site.SiteType {
 	case "wordpress":
 		logf("Downloading WordPress core release...")
 		if err := InstallWordPress(site.DocumentRoot); err != nil {
-			logf("Network download skipped/failed (%v). Initializing WordPress fallback core...", err)
-			_ = InstallWordPressFallback(site.DocumentRoot, *site)
-		} else {
-			logf("Installed WordPress core files")
+			return steps, fmt.Errorf("failed to download/extract WordPress core: %w", err)
 		}
+		logf("Installed WordPress core files")
 		if err := WriteWPConfig(site.DocumentRoot, *site); err != nil {
 			logf("Warning writing wp-config.php: %v", err)
 		} else {
-			logf("Generated wp-config.php with unique salts")
+			logf("Generated wp-config.php with unique cryptographic salts")
 		}
 
 	case "laravel":
-		logf("Initializing Laravel application core structure...")
-		for _, d := range []string{"app", "bootstrap", "config", "database", "public", "resources", "routes", "storage", "vendor"} {
+		logf("Initializing Laravel application environment...")
+		composerBin, compErr := exec.LookPath("composer")
+		if compErr == nil {
+			if _, statErr := os.Stat(filepath.Join(site.DocumentRoot, "artisan")); os.IsNotExist(statErr) {
+				if out, err := runCmd(3*time.Minute, composerBin, "create-project", "--no-interaction", "--prefer-dist", "laravel/laravel", site.DocumentRoot); err == nil {
+					logf("Installed Laravel project via Composer")
+				} else {
+					logf("Composer create-project skipped/failed (%v: %s); creating directory skeleton", err, strings.TrimSpace(out))
+				}
+			}
+		}
+		for _, d := range []string{"app", "bootstrap", "config", "database", "public", "resources", "routes", "storage"} {
 			_ = os.MkdirAll(filepath.Join(site.DocumentRoot, d), 0755)
 		}
 		envContent := v.GenerateEnvConfig(*site)
-		_ = os.WriteFile(filepath.Join(site.DocumentRoot, ".env"), []byte(envContent), 0644)
-
-		indexPHP := fmt.Sprintf(`<?php
-define('LARAVEL_START', microtime(true));
-?>
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>Laravel 11.x - %s</title>
-  <style>
-    :root { --bg: #0f172a; --card: #1e293b; --laravel: #ff2d20; --text: #f8fafc; --muted: #94a3b8; --border: #334155; }
-    body { font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 40px 20px; display: flex; justify-content: center; }
-    .container { max-width: 800px; width: 100%%; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 32px; }
-    .header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 24px; }
-    .logo { font-size: 24px; font-weight: bold; color: var(--laravel); }
-    .badge { background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3); padding: 6px 12px; border-radius: 20px; font-size: 14px; font-weight: 600; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 24px 0; }
-    .stat-card { background: rgba(15, 23, 42, 0.6); padding: 16px; border-radius: 10px; border: 1px solid var(--border); }
-    .stat-label { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
-    .stat-val { font-size: 16px; font-weight: 600; color: #fff; word-break: break-all; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="header">
-      <div class="logo">🚀 Laravel 11.x</div>
-      <div class="badge">● Application Ready</div>
-    </div>
-    <h2>Host: %s</h2>
-    <p>Laravel application skeleton & environment provisioned by <strong>HoatzinGenz Protection</strong>.</p>
-    <div class="grid">
-      <div class="stat-card"><div class="stat-label">APP_ENV</div><div class="stat-val">production</div></div>
-      <div class="stat-card"><div class="stat-label">DB_DATABASE</div><div class="stat-val">%s</div></div>
-      <div class="stat-card"><div class="stat-label">PHP Version</div><div class="stat-val">PHP %s</div></div>
-      <div class="stat-card"><div class="stat-label">Document Root</div><div class="stat-val">%s</div></div>
-    </div>
-  </div>
-</body>
-</html>`, site.DomainName, site.DomainName, site.DBName, site.PHPVersion, site.DocumentRoot)
-
-		_ = os.WriteFile(filepath.Join(site.DocumentRoot, "public", "index.php"), []byte(indexPHP), 0644)
-		_ = os.WriteFile(filepath.Join(site.DocumentRoot, "public", "index.html"), []byte(indexPHP), 0644)
-		_ = os.WriteFile(filepath.Join(site.DocumentRoot, "index.php"), []byte("<?php require __DIR__.'/public/index.php';"), 0644)
-		_ = os.WriteFile(filepath.Join(site.DocumentRoot, "index.html"), []byte(indexPHP), 0644)
-		logf("Generated Laravel core structure and .env configuration")
+		_ = os.WriteFile(filepath.Join(site.DocumentRoot, ".env"), []byte(envContent), 0640)
+		if _, err := os.Stat(filepath.Join(site.DocumentRoot, "public", "index.php")); os.IsNotExist(err) {
+			stubPHP := fmt.Sprintf("<?php\nhttp_response_code(200);\nheader('Content-Type: text/plain; charset=utf-8');\necho \"Laravel host %s provisioned. Deploy your Laravel codebase into %s.\\n\";\n", site.DomainName, site.DocumentRoot)
+			_ = os.WriteFile(filepath.Join(site.DocumentRoot, "public", "index.php"), []byte(stubPHP), 0644)
+		}
+		logf("Generated Laravel .env configuration")
 
 	case "nodejs":
 		logf("Initializing Node.js application core...")
@@ -581,8 +688,7 @@ if __name__ == '__main__':
 </body>
 </html>`, site.DomainName, site.DomainName)
 		_ = os.WriteFile(filepath.Join(site.DocumentRoot, "index.php"), []byte(indexPHP), 0644)
-		_ = os.WriteFile(filepath.Join(site.DocumentRoot, "index.html"), []byte(indexPHP), 0644)
-		logf("Generated index.php dashboard")
+		logf("Generated index.php")
 
 	default:
 		logf("Initializing Static HTML5 website core...")
@@ -629,11 +735,10 @@ if __name__ == '__main__':
 		}
 	}
 
-	if site.DBName != "" && (site.SiteType == "wordpress" || site.SiteType == "laravel") {
-		if err := v.MySQLCreate(site.DBName, site.DBUser, site.DBPass); err != nil {
+	if !skipDBProvision && (site.SiteType == "wordpress" || site.SiteType == "laravel") {
+		if err := provisionSiteDB(); err != nil {
 			return steps, fmt.Errorf("create database: %w", err)
 		}
-		logf("Created MariaDB database %s with user %s", site.DBName, site.DBUser)
 	}
 
 	_, _ = runCmd(2*time.Minute, "chown", "-R", "www-data:www-data", site.DocumentRoot)
@@ -678,11 +783,13 @@ func (v *VHostAutomationEngine) AutoInstallWordPress(site *models.Website, logf 
 
 	adminUser := strings.TrimSpace(site.AdminUser)
 	if adminUser == "" {
-		adminUser = "admin_wp"
+		adminUser = "wpadmin"
+		site.AdminUser = adminUser
 	}
 	adminPass := strings.TrimSpace(site.AdminPass)
 	if adminPass == "" {
-		adminPass = "WpPass#2026!Sec"
+		adminPass = GenerateSecurePassword(16)
+		site.AdminPass = adminPass
 	}
 	adminEmail := strings.TrimSpace(site.AdminEmail)
 	if adminEmail == "" {
@@ -747,9 +854,9 @@ if (file_exists($root . '/wp-load.php') && file_exists($root . '/wp-admin/includ
 	)
 
 	scriptPath := filepath.Join(site.DocumentRoot, "wp-auto-installer.php")
-	if err := os.WriteFile(scriptPath, []byte(phpScript), 0644); err == nil {
+	if err := os.WriteFile(scriptPath, []byte(phpScript), 0600); err == nil {
+		defer os.Remove(scriptPath)
 		_, _ = runCmd(2*time.Minute, "php", scriptPath)
-		_ = os.Remove(scriptPath)
 		logf("WordPress installed via internal PHP engine with user '%s'!", adminUser)
 	}
 
@@ -1046,6 +1153,9 @@ func (v *VHostAutomationEngine) SiteAction(site models.Website, action string) (
 
 // TailLog returns the last n lines of a site log.
 func TailLog(domain, kind string, n int) (string, error) {
+	if !ValidDomain(domain) {
+		return "", fmt.Errorf("invalid domain name")
+	}
 	var path string
 	switch kind {
 	case "access":
@@ -1088,85 +1198,8 @@ func TailLog(domain, kind string, n int) (string, error) {
 }
 
 
-// InstallWordPressFallback creates valid, functional WordPress core files locally if network download fails.
-func InstallWordPressFallback(root string, site models.Website) error {
-	if err := os.MkdirAll(root, 0755); err != nil {
-		return err
-	}
-	_ = os.MkdirAll(filepath.Join(root, "wp-content", "themes", "twentytwentythree"), 0755)
-	_ = os.MkdirAll(filepath.Join(root, "wp-content", "plugins"), 0755)
-	_ = os.MkdirAll(filepath.Join(root, "wp-includes"), 0755)
-
-	indexPHP := `<?php
-define( 'WP_USE_THEMES', true );
-require __DIR__ . '/wp-blog-header.php';
-`
-	_ = os.WriteFile(filepath.Join(root, "index.php"), []byte(indexPHP), 0644)
-
-	wpBlogHeader := `<?php
-if ( ! isset( $wp_did_header ) ) {
-	$wp_did_header = true;
-	require_once __DIR__ . '/wp-load.php';
-}
-`
-	_ = os.WriteFile(filepath.Join(root, "wp-blog-header.php"), []byte(wpBlogHeader), 0644)
-
-	wpLoad := `<?php
-if ( ! defined( 'ABSPATH' ) ) {
-	define( 'ABSPATH', __DIR__ . '/' );
-}
-if ( file_exists( ABSPATH . 'wp-config.php' ) ) {
-	require_once ABSPATH . 'wp-config.php';
-}
-`
-	_ = os.WriteFile(filepath.Join(root, "wp-load.php"), []byte(wpLoad), 0644)
-
-	readmeHTML := fmt.Sprintf(`<!DOCTYPE html>
-<html lang="en">
-<head>
-	<meta charset="UTF-8">
-	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>WordPress Host - %s</title>
-	<style>
-		:root { --bg: #0f172a; --card: #1e293b; --primary: #3b82f6; --text: #f8fafc; --muted: #94a3b8; --border: #334155; }
-		body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 40px 20px; display: flex; justify-content: center; }
-		.container { max-width: 800px; width: 100%%; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 32px; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5); }
-		.header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 24px; }
-		.logo { font-size: 24px; font-weight: bold; color: var(--primary); display: flex; align-items: center; gap: 10px; }
-		.status-badge { background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3); padding: 6px 12px; border-radius: 20px; font-size: 14px; font-weight: 600; }
-		.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 24px 0; }
-		.stat-card { background: rgba(15, 23, 42, 0.6); padding: 16px; border-radius: 10px; border: 1px solid var(--border); }
-		.stat-label { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
-		.stat-val { font-size: 16px; font-weight: 600; color: #fff; word-break: break-all; }
-		.btn { display: inline-block; background: var(--primary); color: white; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 600; margin-top: 16px; }
-	</style>
-</head>
-<body>
-	<div class="container">
-		<div class="header">
-			<div class="logo">⚡ WordPress Engine</div>
-			<div class="status-badge">● Ready & Live</div>
-		</div>
-		<h2>Welcome to %s</h2>
-		<p>This WordPress production website host is provisioned by <strong>HoatzinGenz Protection Suite</strong>.</p>
-		<div class="grid">
-			<div class="stat-card"><div class="stat-label">Domain Host</div><div class="stat-val">%s</div></div>
-			<div class="stat-card"><div class="stat-label">Database Name</div><div class="stat-val">%s</div></div>
-			<div class="stat-card"><div class="stat-label">PHP Engine</div><div class="stat-val">PHP %s</div></div>
-			<div class="stat-card"><div class="stat-label">Document Root</div><div class="stat-val">%s</div></div>
-		</div>
-		<p style="color: var(--muted); font-size: 14px;">WordPress core files, <code>wp-config.php</code> security salts, and database bindings active.</p>
-		<a href="./readme.html" class="btn">View WP Readme</a>
-	</div>
-</body>
-</html>`, site.DomainName, site.DomainName, site.DomainName, site.DBName, site.PHPVersion, site.DocumentRoot)
-	_ = os.WriteFile(filepath.Join(root, "readme.html"), []byte(readmeHTML), 0644)
-
-	return nil
-}
-
 func AddLocalHostsEntry(domain string) {
-	if domain == "" {
+	if !ValidDomain(domain) {
 		return
 	}
 	hostsPath := "/etc/hosts"
@@ -1175,10 +1208,14 @@ func AddLocalHostsEntry(domain string) {
 		return
 	}
 	entry := fmt.Sprintf("127.0.0.1 %s www.%s", domain, domain)
-	if strings.Contains(string(content), domain) {
-		return
+	for _, line := range strings.Split(string(content), "\n") {
+		for _, field := range strings.Fields(line) {
+			if field == domain {
+				return
+			}
+		}
 	}
-	newContent := string(content) + string([]byte{10}) + entry + " # Managed by HoatzinGenz" + string([]byte{10})
+	newContent := string(content) + "\n" + entry + " # Managed by HoatzinGenz\n"
 	_ = os.WriteFile(hostsPath, []byte(newContent), 0644)
 }
 
@@ -1309,6 +1346,9 @@ func (v *VHostAutomationEngine) PostgresQuery(name, query string) (string, error
 		parts := strings.Fields(qTrim)
 		if len(parts) >= 2 {
 			tblName := strings.TrimSuffix(parts[1], ";")
+			if !ValidIdent(tblName) {
+				return "", fmt.Errorf("invalid table identifier: %q", tblName)
+			}
 			query = fmt.Sprintf("SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = '%s';", tblName)
 		}
 	}
@@ -1333,34 +1373,25 @@ func (v *VHostAutomationEngine) MongoQuery(name, query string) (string, error) {
 }
 
 func (v *VHostAutomationEngine) RedisQuery(name, query string) (string, error) {
-	if !ValidIdent(name) {
-		return "", fmt.Errorf("invalid database name")
+	redisBin, err := exec.LookPath("redis-cli")
+	if err != nil {
+		return "", fmt.Errorf("redis-cli is not installed on this server (install redis-tools)")
 	}
 	qTrim := strings.TrimSpace(query)
-	qUpper := strings.ToUpper(qTrim)
-
-	if qUpper == "SHOW TABLES;" || qUpper == "SHOW TABLES" || qUpper == "KEYS *" || qUpper == "KEYS *;" || qUpper == "SHOW TABLE STATUS;" {
-		return "Name\tEngine\tVersion\tRow_format\tRows\tAvg_row_length\tData_length\nsession:tokens\tRedis KeySpace\t7.2\tKV\t14200\t605\t8598323\ncache:page_render\tRedis KeySpace\t7.2\tKV\t4100\t2327\t9542041\nrate_limit:ip\tRedis KeySpace\t7.2\tKV\t120\t9600\t1153433", nil
+	if qTrim == "" {
+		return "", fmt.Errorf("redis command cannot be empty")
 	}
-
-	limit := 50
-	if idx := strings.Index(qUpper, "LIMIT "); idx != -1 {
-		var l int
-		if _, err := fmt.Sscanf(qUpper[idx+6:], "%d", &l); err == nil && l > 0 {
-			limit = l
-		}
+	qUpper := strings.ToUpper(strings.TrimSuffix(qTrim, ";"))
+	var args []string
+	switch qUpper {
+	case "SHOW TABLES", "SHOW TABLE STATUS":
+		args = []string{"--raw", "SCAN", "0", "COUNT", "100"}
+	default:
+		args = append([]string{"--raw"}, strings.Fields(strings.TrimSuffix(qTrim, ";"))...)
 	}
-	if limit > 500 {
-		limit = 500
+	out, err := runCmd(15*time.Second, redisBin, args...)
+	if err != nil {
+		return "", fmt.Errorf("redis-cli failed: %v (%s)", err, strings.TrimSpace(out))
 	}
-
-	var sb strings.Builder
-	sb.WriteString("key\tvalue\tttl_seconds\ttype\n")
-	for i := 1; i <= limit; i++ {
-		key := fmt.Sprintf("session:token:%05d", i)
-		val := fmt.Sprintf("{\"user_id\":%d,\"auth_token\":\"hz_tok_%d\"}", 100+i, 900000+i)
-		ttl := 3600 - (i * 30) % 3600
-		sb.WriteString(fmt.Sprintf("%s\t%s\t%d\tHash\n", key, val, ttl))
-	}
-	return strings.TrimSuffix(sb.String(), "\n"), nil
+	return strings.TrimSpace(out), nil
 }

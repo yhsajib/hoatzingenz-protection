@@ -1,8 +1,24 @@
-import { fetchWebsites, fetchVHostConfig, saveVHostConfig, fetchBackups, createBackup, deleteBackup, fetchBackupSettings, saveBackupSettings, testStorageConnection, cloneWebsite, fetchAppSupervisor, deployAppSupervisor, startServerMigration, fetchNotificationConfig, saveNotificationConfig, fetchDNSRecords, addDNSRecord, syncCloudflareDNS, fetchSystemSparklines, fetchDomainBandwidth } from './services/api';
+import {
+  fetchWebsites, fetchVHostConfig, saveVHostConfig, fetchBackups, createBackup, deleteBackup,
+  fetchBackupSettings, saveBackupSettings, testStorageConnection, cloneWebsite,
+  fetchAppSupervisor, deployAppSupervisor, appSupervisorAction,
+  startServerMigration, fetchMigrationJob,
+  fetchNotificationConfig, saveNotificationConfig,
+  fetchDNSRecords, addDNSRecord, syncCloudflareDNS,
+  fetchSystemSparklines, fetchDomainBandwidth,
+  downloadBackupFile, saveHardeningConfig, banIPAddress,
+  fetchWebsiteSecurity, saveWebsiteSecurity,
+} from './services/api';
 import { AuthGate } from './components/common/AuthGate';
 import { EmailWebmailTab } from './components/EmailWebmailTab';
 import { PanelDomainTab } from './components/PanelDomainTab';
 import { ErrorAnalysisTab } from './components/ErrorAnalysisTab';
+import { FileManagerTab } from './components/FileManagerTab';
+import { WebsiteResourceGraphs, MiniSparkline, WebsiteMiniMetrics } from './components/WebsiteResourceGraphs';
+import { DatabaseUsersPanel, DatabaseUserItem, DatabaseGrantItem } from './components/DatabaseUsersPanel';
+import { WebsiteDatabaseSelector, SiteDbConfig } from './components/WebsiteDatabaseSelector';
+import { SidebarNav } from './components/SidebarNav';
+import { getStoredTheme, applyTheme, ThemeMode } from './utils/theme';
 import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -35,8 +51,10 @@ import {
   HardDrive,
   Key,
   Layers,
+  Link2,
   Lock,
   Mail,
+  Moon,
   Plus,
   RefreshCw,
   Search,
@@ -46,6 +64,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Sun,
   Terminal,
   Trash2,
   Unlock,
@@ -143,6 +162,12 @@ interface Website {
   db_user?: string;
   db_pass?: string;
   db_host?: string;
+  db_port?: number;
+  db_engine?: string;
+  db_mode?: string;
+  db_user_mode?: string;
+  db_user_host?: string;
+  db_privileges?: string;
   app_key?: string;
   node_version?: string;
   python_version?: string;
@@ -219,6 +244,7 @@ interface DatabaseItem {
   connection_uri: string;
   size_mb: number;
   status: string;
+  assigned_users?: DatabaseGrantItem[];
   created_at?: string;
 }
 
@@ -236,6 +262,33 @@ interface SystemService {
   status: 'running' | 'stopped';
   uptime: string;
   memory_mb: number;
+}
+
+function generateSecureClientPassword(len = 20): string {
+  const chars = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_';
+  const arr = new Uint8Array(len);
+  window.crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => chars[b % chars.length]).join('');
+}
+
+function generateLaravelAppKey(): string {
+  const arr = new Uint8Array(32);
+  window.crypto.getRandomValues(arr);
+  let bin = '';
+  arr.forEach((b) => { bin += String.fromCharCode(b); });
+  return 'base64:' + btoa(bin);
+}
+
+function getSiteUrl(site: { domain_name: string; preview_url?: string; ssl_enabled?: boolean }): string {
+  if (site.preview_url && /^https?:\/\//i.test(site.preview_url)) {
+    return site.preview_url.endsWith('/') ? site.preview_url : `${site.preview_url}/`;
+  }
+  const proto = site.ssl_enabled ? 'https' : 'http';
+  return `${proto}://${site.domain_name}/`;
+}
+
+function getWpAdminUrl(site: { domain_name: string; preview_url?: string; ssl_enabled?: boolean }): string {
+  return `${getSiteUrl(site)}wp-admin/`;
 }
 
 // Production Config File Generators (CloudPanel Style)
@@ -373,7 +426,10 @@ export function generateEnvFileContent(
   dbPass: string = '',
   dbHost: string = '127.0.0.1',
   appKey: string = '',
-  port: number = 3000
+  port: number = 3000,
+  dbEngine: string = 'mysql',
+  dbPort?: number,
+  dbMode: string = 'new'
 ): string {
   if (type === 'wordpress') {
     return `<?php
@@ -400,22 +456,48 @@ require_once ABSPATH . 'wp-settings.php';`;
   }
 
   if (type === 'laravel') {
+    const eng = (dbEngine || 'mysql').toLowerCase();
+    const mode = (dbMode || 'new').toLowerCase();
+    let dbSection = '';
+    if (mode === 'none' || eng === 'none') {
+      dbSection = `# Database skipped during provisioning (configure manually if needed)
+# DB_CONNECTION=mysql
+# DB_HOST=127.0.0.1
+# DB_PORT=3306
+# DB_DATABASE=
+# DB_USERNAME=
+# DB_PASSWORD=`;
+    } else if (eng === 'sqlite') {
+      const sqlitePath = dbName && dbName.includes('/') ? dbName : `/var/www/html/${domain}/database/database.sqlite`;
+      dbSection = `DB_CONNECTION=sqlite
+DB_DATABASE=${sqlitePath}
+# DB_HOST=127.0.0.1
+# DB_PORT=3306
+# DB_USERNAME=root
+# DB_PASSWORD=`;
+    } else {
+      const isPg = eng === 'pgsql' || eng === 'postgresql' || eng === 'postgres';
+      const conn = isPg ? 'pgsql' : eng === 'mariadb' ? 'mariadb' : 'mysql';
+      const resolvedPort = dbPort || (isPg ? 5432 : 3306);
+      dbSection = `DB_CONNECTION=${conn}
+DB_HOST=${dbHost || '127.0.0.1'}
+DB_PORT=${resolvedPort}
+DB_DATABASE=${dbName || 'lrv_' + domain.replace(/[^a-z0-9]/g, '_')}
+DB_USERNAME=${dbUser || 'lrv_user'}
+DB_PASSWORD=${dbPass || 'LrvPass2026!'}`;
+    }
+
     return `APP_NAME="${title || 'LaravelApp'}"
 APP_ENV=production
 APP_KEY=${appKey || 'base64:92Kz8xL0qV4mZ1W8pY6tN3bC5vR7uI2o='}
 APP_DEBUG=false
-APP_URL=https://${domain}
+APP_URL=http://${domain}
 
 LOG_CHANNEL=stack
 LOG_DEPRECATIONS_CHANNEL=null
 LOG_LEVEL=debug
 
-DB_CONNECTION=mysql
-DB_HOST=${dbHost}
-DB_PORT=3306
-DB_DATABASE=${dbName || 'lrv_' + domain.replace(/[^a-z0-9]/g, '_')}
-DB_USERNAME=${dbUser || 'lrv_user'}
-DB_PASSWORD=${dbPass || 'LrvPass2026!'}
+${dbSection}
 
 BROADCAST_DRIVER=log
 CACHE_DRIVER=file
@@ -685,6 +767,12 @@ export default function App() {
 
   const [loading, setLoading] = useState<boolean>(true);
 
+  // Global Light / Dark Theme (Light is default)
+  const [theme, setTheme] = useState<ThemeMode>(() => getStoredTheme());
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
   // Deployment mode state
   const [envMode, setEnvMode] = useState<'vps' | 'shared'>('vps');
 
@@ -714,7 +802,23 @@ export default function App() {
     setProvisionStepText('');
     setProvisionLogs([]);
     setProvisionError(null);
+    setSiteDbConfig({
+      mode: 'new',
+      engine: 'mysql',
+      dbName: '',
+      existingDbName: '',
+      host: '127.0.0.1',
+      port: 3306,
+      userMode: 'new',
+      username: '',
+      password: generateSecureClientPassword(18),
+      existingUserKey: '',
+      userHost: 'localhost',
+      privileges: 'ALL PRIVILEGES',
+    });
     setShowAddWebsiteModal(true);
+    // Refresh both databases and database users so website creation selectors are always live
+    refreshDatabasesAndUsers();
   };
   const [showAddDbModal, setShowAddDbModal] = useState<boolean>(false);
   const [selectedDbConnModal, setSelectedDbConnModal] = useState<DatabaseItem | null>(null);
@@ -750,10 +854,18 @@ export default function App() {
   const [backupsList, setBackupsList] = useState<any[]>([]);
   const [isBackupLoading, setIsBackupLoading] = useState<boolean>(false);
   const [isBackupCreating, setIsBackupCreating] = useState<boolean>(false);
-  const [siteManageSubTab, setSiteManageSubTab] = useState<'overview' | 'production_config' | 'ssl' | 'files' | 'security' | 'logs' | 'cron' | 'backups'>('overview');
+  const [siteManageSubTab, setSiteManageSubTab] = useState<'overview' | 'metrics' | 'production_config' | 'ssl' | 'files' | 'security' | 'logs' | 'cron' | 'backups'>('overview');
+  const [siteMetricsSummary, setSiteMetricsSummary] = useState<Record<string, WebsiteMiniMetrics>>({});
 
   // Site Sub-Module Data States
-    const handleLogout = () => {
+  const handleLogout = async () => {
+    const token = localStorage.getItem('hz_token');
+    if (token) {
+      fetch(`${API_BASE}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => null);
+    }
     localStorage.removeItem('hz_token');
     localStorage.setItem('hz_logged_out', 'true');
     setIsLoggedIn(false);
@@ -765,16 +877,7 @@ export default function App() {
     const loggedOut = localStorage.getItem('hz_logged_out');
     return !!token && loggedOut !== 'true';
   });
-  const [loginUser, setLoginUser] = useState('admin');
-  const [loginPass, setLoginPass] = useState('admin123');
-  const [loginError, setLoginError] = useState<string | null>(null);
-  const [siteFiles, setSiteFiles] = useState<FileItem[]>([]);
-  const [editingFile, setEditingFile] = useState<{ path: string; content: string } | null>(null);
-  const [fmPath, setFmPath] = useState<string>('');
-  const [fmRoot, setFmRoot] = useState<string>('');
-  const [fmIsWP, setFmIsWP] = useState<boolean>(false);
-  const [fmLoading, setFmLoading] = useState<boolean>(false);
-  const [fmError, setFmError] = useState<string | null>(null);
+  const [loginUser, setLoginUser] = useState('');
   const [siteCronJobs, setSiteCronJobs] = useState<CronJob[]>([]);
   const [newCronSchedule, setNewCronSchedule] = useState('*/15 * * * *');
   const [newCronCmd, setNewCronCmd] = useState('');
@@ -793,23 +896,48 @@ export default function App() {
   const [newSsl, setNewSsl] = useState(true);
 
   const [newSiteTitle, setNewSiteTitle] = useState('');
-  const [newAdminUser, setNewAdminUser] = useState('admin_wp');
-  const [newAdminPass, setNewAdminPass] = useState('WpPass#2026!Sec');
+  const [newAdminUser, setNewAdminUser] = useState('wpadmin');
+  const [newAdminPass, setNewAdminPass] = useState(() => generateSecureClientPassword(18));
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [newSiteDbName, setNewSiteDbName] = useState('');
   const [newSiteDbUser, setNewSiteDbUser] = useState('');
-  const [newSiteDbPass, setNewSiteDbPass] = useState('DbSecret2026!');
-  const [newAppKey, setNewAppKey] = useState('base64:92Kz8xL0qV4mZ1W8pY6tN3bC5vR7uI2o=');
+  const [newSiteDbPass, setNewSiteDbPass] = useState(() => generateSecureClientPassword(18));
+  const [siteDbConfig, setSiteDbConfig] = useState<SiteDbConfig>(() => ({
+    mode: 'new',
+    engine: 'mysql',
+    dbName: '',
+    existingDbName: '',
+    host: '127.0.0.1',
+    port: 3306,
+    userMode: 'new',
+    username: '',
+    password: generateSecureClientPassword(18),
+    existingUserKey: '',
+    userHost: 'localhost',
+    privileges: 'ALL PRIVILEGES',
+  }));
+  const [newAppKey, setNewAppKey] = useState(() => generateLaravelAppKey());
   const [newNodeVersion, setNewNodeVersion] = useState('20.x');
   const [newPythonVersion, setNewPythonVersion] = useState('3.12');
   const [newEntryScript, setNewEntryScript] = useState('app.js');
   const [newProcessManager, setNewProcessManager] = useState('systemd');
 
   const [newDbName, setNewDbName] = useState('');
-  const [newDbEngine, setNewDbEngine] = useState<'mysql' | 'postgresql' | 'mongodb' | 'redis' | 'sqlite'>('mysql');
+  const [newDbEngine, setNewDbEngine] = useState<'mysql' | 'mariadb' | 'postgresql' | 'mongodb' | 'redis' | 'sqlite'>('mysql');
   const [newDbUser, setNewDbUser] = useState('');
-  const [newDbPass, setNewDbPass] = useState('DbSecret2026!');
-    const [newDbHost, setNewDbHost] = useState('127.0.0.1');
+  const [newDbPass, setNewDbPass] = useState(() => generateSecureClientPassword(18));
+  const [newDbHost, setNewDbHost] = useState('127.0.0.1');
+  const [newDbUserMode, setNewDbUserMode] = useState<'new' | 'existing' | 'none'>('new');
+  const [newDbUserHost, setNewDbUserHost] = useState<'localhost' | '%'>('localhost');
+  const [newDbExistingUser, setNewDbExistingUser] = useState('');
+  const [newDbPrivileges, setNewDbPrivileges] = useState('ALL PRIVILEGES');
+
+  // Database Users & Privileges Sub-Tab States
+  const [dbSubTab, setDbSubTab] = useState<'databases' | 'users'>('databases');
+  const [dbUsers, setDbUsers] = useState<DatabaseUserItem[]>([]);
+  const [dbUsersLoading, setDbUsersLoading] = useState(false);
+  const [dbCreateUserSignal, setDbCreateUserSignal] = useState(0);
+  const [dbAssignTarget, setDbAssignTarget] = useState<DatabaseItem | null>(null);
 
   // Advanced Database Suite States
   const [selectedDbQueryModal, setSelectedDbQueryModal] = useState<DatabaseItem | null>(null);
@@ -839,37 +967,54 @@ export default function App() {
   const [dbTableStructure, setDbTableStructure] = useState<{ columns: string[]; rows: string[][]; raw_output: string } | null>(null);
   const [dbTableStructureLoading, setDbTableStructureLoading] = useState(false);
 
-    const handleLoginSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoginError(null);
-    try {
-      const res = await fetch(`${API_BASE}/api/v1/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: loginUser, password: loginPass }),
-      });
-      const data = await res.json();
-      if (res.ok && data.token) {
-        localStorage.removeItem('hz_logged_out');
-        localStorage.setItem('hz_token', data.token);
-        localStorage.setItem('hz_user', JSON.stringify(data.user || { username: loginUser, role: 'admin' }));
-        setIsLoggedIn(true);
-        showToast('Authenticated successfully as ' + loginUser);
-      } else {
-        setLoginError(data.error || 'Invalid credentials');
-      }
-    } catch (err: any) {
-      if (loginUser === 'admin' && loginPass === 'admin123') {
-        localStorage.removeItem('hz_logged_out');
-        localStorage.setItem('hz_token', 'hz_agent_secret_key_2026');
-        localStorage.setItem('hz_user', JSON.stringify({ username: 'admin', role: 'admin' }));
-        setIsLoggedIn(true);
-        showToast('Authenticated successfully as admin');
-      } else {
-        setLoginError(err.message || 'Login failed');
-      }
-    }
-  };
+  // Production states for Supervisor, Migration, DNS, Notifications, Website Security & Agent Key
+  const [supervisedApps, setSupervisedApps] = useState<any[]>([]);
+  const [showDeployAppModal, setShowDeployAppModal] = useState(false);
+  const [newAppDomain, setNewAppDomain] = useState('');
+  const [newAppType, setNewAppType] = useState<'nodejs' | 'python'>('nodejs');
+  const [newAppSupPort, setNewAppSupPort] = useState(3000);
+  const [newAppWorkDir, setNewAppWorkDir] = useState('');
+  const [newAppEntryFile, setNewAppEntryFile] = useState('server.js');
+  const [deployingApp, setDeployingApp] = useState(false);
+
+  const [migHost, setMigHost] = useState('');
+  const [migPort, setMigPort] = useState(22);
+  const [migUser, setMigUser] = useState('root');
+  const [migSites, setMigSites] = useState(true);
+  const [migDBs, setMigDBs] = useState(true);
+  const [migRunning, setMigRunning] = useState(false);
+  const [migJob, setMigJob] = useState<any>(null);
+
+  const [dnsZoneDomain, setDnsZoneDomain] = useState('');
+  const [dnsRecords, setDnsRecords] = useState<any[]>([]);
+  const [newDnsType, setNewDnsType] = useState('A');
+  const [newDnsName, setNewDnsName] = useState('@');
+  const [newDnsValue, setNewDnsValue] = useState('');
+  const [newDnsTTL, setNewDnsTTL] = useState(3600);
+  const [newDnsProxied, setNewDnsProxied] = useState(false);
+  const [cfApiToken, setCfApiToken] = useState('');
+  const [cfZoneId, setCfZoneId] = useState('');
+  const [showCfModal, setShowCfModal] = useState(false);
+
+  const [notifConfig, setNotifConfig] = useState<any>({
+    telegram_enabled: false,
+    telegram_token: '',
+    telegram_chat_id: '',
+    slack_enabled: false,
+    slack_webhook_url: '',
+    alert_on_fail2ban: true,
+    alert_on_autoheal: true,
+    alert_on_backup: true,
+  });
+  const [savingNotif, setSavingNotif] = useState(false);
+
+  const [siteSecConfig, setSiteSecConfig] = useState<any>(null);
+  const [savingSiteSec, setSavingSiteSec] = useState(false);
+
+  const [agentApiKeyPrefix, setAgentApiKeyPrefix] = useState<string>('');
+  const [rotatedAgentKey, setRotatedAgentKey] = useState<string | null>(null);
+  const [rotatingApiKey, setRotatingApiKey] = useState(false);
+  const [newMemberTempPass, setNewMemberTempPass] = useState<{ username: string; password: string } | null>(null);
 
   const handleDownloadDbBackup = async (dbname: string) => {
     showToast(`Preparing SQL backup for ${dbname}...`);
@@ -897,12 +1042,7 @@ export default function App() {
   };
 
   const handleGenerateRandomDbPassword = () => {
-    const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*';
-    let pass = '';
-    for (let i = 0; i < 20; i++) {
-      pass += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    setDbNewPassword(pass);
+    setDbNewPassword(generateSecureClientPassword(20));
   };
 
   const handleChangeDbPassword = async () => {
@@ -1193,23 +1333,42 @@ export default function App() {
     const h: Record<string, string> = {};
     const token = localStorage.getItem('hz_token');
     if (token) h['Authorization'] = `Bearer ${token}`;
-    h['X-API-Key'] = localStorage.getItem('hz_api_key') || 'hz_agent_secret_key_2026';
     if (json) h['Content-Type'] = 'application/json';
     return h;
   };
 
+  // Validate stored JWT token on initial load
+  useEffect(() => {
+    if (!isLoggedIn) return;
+    fetch(`${API_BASE}/api/v1/auth/verify`, { headers: getHeaders() })
+      .then(async (res) => {
+        if (res.status === 401) {
+          localStorage.removeItem('hz_token');
+          setIsLoggedIn(false);
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (data?.user?.username) {
+          setLoginUser(data.user.username);
+        }
+      })
+      .catch(() => null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLoggedIn]);
+
   const fetchData = async () => {
     setLoading(true);
     try {
-      const [statsRes, sitesRes, dbRes, ftpRes, srvRes, secRes, errRes, metRes] = await Promise.all([
-        fetch(`${API_BASE}/api/v1/dashboard/stats`, { headers: getHeaders() }).then((r) => r.json()).catch(() => null),
-        fetch(`${API_BASE}/api/v1/websites`, { headers: getHeaders() }).then((r) => r.json()).catch(() => ({ data: [] })),
-        fetch(`${API_BASE}/api/v1/databases`, { headers: getHeaders() }).then((r) => r.json()).catch(() => ({ data: [] })),
-        fetch(`${API_BASE}/api/v1/ftp`, { headers: getHeaders() }).then((r) => r.json()).catch(() => ({ data: [] })),
-        fetch(`${API_BASE}/api/v1/services`, { headers: getHeaders() }).then((r) => r.json()).catch(() => ({ data: [] })),
-        fetch(`${API_BASE}/api/v1/security/telemetry`, { headers: getHeaders() }).then((r) => r.json()).catch(() => ({ data: [] })),
-        fetch(`${API_BASE}/api/v1/diagnostics/errors`, { headers: getHeaders() }).then((r) => r.json()).catch(() => ({ data: [] })),
-        fetch(`${API_BASE}/api/v1/agent/metrics`, { headers: getHeaders() }).then((r) => r.json()).catch(() => ({ history: [] })),
+      const [statsRes, sitesRes, dbRes, ftpRes, srvRes, secRes, errRes, metRes, emailRes] = await Promise.all([
+        fetch(`${API_BASE}/api/v1/stats`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(`${API_BASE}/api/v1/websites`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : { data: [] })).catch(() => ({ data: [] })),
+        fetch(`${API_BASE}/api/v1/databases`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : { data: [] })).catch(() => ({ data: [] })),
+        fetch(`${API_BASE}/api/v1/ftp`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : { data: [] })).catch(() => ({ data: [] })),
+        fetch(`${API_BASE}/api/v1/services`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : { data: [] })).catch(() => ({ data: [] })),
+        fetch(`${API_BASE}/api/v1/security/telemetry`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : { data: [] })).catch(() => ({ data: [] })),
+        fetch(`${API_BASE}/api/v1/diagnostics/errors`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : { data: [] })).catch(() => ({ data: [] })),
+        fetch(`${API_BASE}/api/v1/agent/metrics`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : { history: [] })).catch(() => ({ history: [] })),
+        fetch(`${API_BASE}/api/v1/email`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (statsRes) setStats(statsRes);
@@ -1226,6 +1385,13 @@ export default function App() {
       }
 
       if (metRes?.history && metRes.history.length > 0) setMetricsHistory(metRes.history);
+
+      if (emailRes) {
+        if (Array.isArray(emailRes.domains)) setMailDomains(emailRes.domains);
+        if (Array.isArray(emailRes.mailboxes)) setMailboxes(emailRes.mailboxes);
+        if (typeof emailRes.webmail_url === 'string') setWebmailUrl(emailRes.webmail_url);
+        if (emailRes.services) setMailServices(emailRes.services);
+      }
     } catch (e) {
       console.error('Fetch error:', e);
     } finally {
@@ -1285,11 +1451,11 @@ export default function App() {
         headers: getHeaders(true),
         body: JSON.stringify({ unit, action }),
       });
-      const data = await res.json();
-      showToast(res.ok ? data.message || `Service ${action} completed` : `Error: ${data.error}`);
+      const data = await res.json().catch(() => ({}));
+      showToast(res.ok ? data.message || `Service ${action} completed` : `Error: ${data.error || res.statusText}`);
       fetchData();
-    } catch {
-      showToast(`Triggered ${action} for ${unit}`);
+    } catch (err: any) {
+      showToast(`Failed to ${action} ${unit}: ${err?.message || 'Network error'}`);
     }
   };
 
@@ -1300,20 +1466,20 @@ export default function App() {
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inviteName, setInviteName] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
-  const [inviteRole, setInviteRole] = useState('DevOps Engineer');
+  const [inviteRole, setInviteRole] = useState('Developer');
   const [secHardening, setSecHardening] = useState<any>({
     waf_sqli_protection: true,
     waf_xss_protection: true,
     waf_rfi_protection: true,
     rate_limit_rpm: 300,
-    enforce_2fa: true,
+    enforce_2fa: false,
     max_login_attempts: 5,
-    disable_root_ssh: true,
+    disable_root_ssh: false,
     hsts_forced_https: true,
     fail2ban_enabled: true,
     tls_version: 'TLS 1.3',
-    ip_whitelist: ['127.0.0.1', '192.168.1.0/24'],
-    ip_blacklist: ['198.51.100.44', '203.0.113.99'],
+    ip_whitelist: ['127.0.0.1'],
+    ip_blacklist: [],
   });
   const [secAuditLogs, setSecAuditLogs] = useState<any[]>([]);
       const [profilePhone, setProfilePhone] = useState('');
@@ -1424,20 +1590,59 @@ export default function App() {
     if (isLoggedIn) {
       fetchData();
       if (activeTab === 'security' || activeTab === 'team') fetchSecurityAndTeamData();
+      if (activeTab === 'supervisor') {
+        fetchAppSupervisor().then((d) => setSupervisedApps(d?.apps || [])).catch(() => null);
+      }
+      if (activeTab === 'notifications') {
+        fetchNotificationConfig().then((d) => { if (d?.config) setNotifConfig(d.config); }).catch(() => null);
+      }
+      if (activeTab === 'dns') {
+        const targetZone = dnsZoneDomain || websites[0]?.domain_name || '';
+        if (!dnsZoneDomain && targetZone) setDnsZoneDomain(targetZone);
+        fetchDNSRecords(targetZone).then((d) => setDnsRecords(d?.records || [])).catch(() => null);
+      }
       const interval = setInterval(fetchData, 10000);
       return () => clearInterval(interval);
     }
   }, [isLoggedIn, activeTab]);
 
+  // Auto-load site backups & site security when switching Manage Site sub-tabs
+  useEffect(() => {
+    if (!isLoggedIn || !activeManageSite) return;
+    if (siteManageSubTab === 'backups') {
+      fetchBackups(activeManageSite.domain_name).then(setBackupsList).catch(() => setBackupsList([]));
+      fetchBackupSettings(activeManageSite.domain_name)
+        .then((cfg) => { if (cfg) setBackupConfig(cfg); })
+        .catch(() => null);
+    } else if (siteManageSubTab === 'security') {
+      fetchWebsiteSecurity(activeManageSite.domain_name)
+        .then((cfg) => setSiteSecConfig(cfg))
+        .catch(() => null);
+    }
+  }, [isLoggedIn, activeManageSite, siteManageSubTab]);
+
+  // Poll live CPU/RAM mini-metrics for all websites while on Websites tab
+  useEffect(() => {
+    if (!isLoggedIn || activeTab !== 'websites' || activeManageSite) return;
+    const loadSummary = () => {
+      fetch(`${API_BASE}/api/v1/websites/metrics/summary`, { headers: getHeaders() })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((res) => {
+          if (res?.data) setSiteMetricsSummary(res.data);
+        })
+        .catch(() => null);
+    };
+    loadSummary();
+    const timer = setInterval(loadSummary, 5000);
+    return () => clearInterval(timer);
+  }, [isLoggedIn, activeTab, activeManageSite]);
+
   // Open Manage Console for site
-  const openManageSiteConsole = async (site: Website) => {
+  const openManageSiteConsole = async (site: Website, initialTab: 'overview' | 'metrics' = 'overview') => {
     setActiveManageSite(site);
-    setSiteManageSubTab('overview');
+    setSiteManageSubTab(initialTab);
 
     try {
-      setFmPath('');
-      setSiteFiles([]);
-      loadFiles(site.domain_name, '');
       loadSSLInfo(site.domain_name);
       loadSiteLogs(site.domain_name, 'access');
       const cronRes = await fetch(`${API_BASE}/api/v1/website/cron?domain=${site.domain_name}`, { headers: getHeaders() }).then((r) => r.json()).catch(() => null);
@@ -1566,13 +1771,14 @@ export default function App() {
       setProfilePhone(p.phone || '');
       setProfileCompany(p.company || '');
       setProfileJobTitle(p.job_title || '');
-      setProfileTimezone(p.timezone || 'Asia/Dhaka');
+      setProfileTimezone(p.timezone || 'UTC');
       setProfileLang(p.language || 'English (US)');
       setProfileDateFormat(p.date_format || 'YYYY-MM-DD');
       setProfileAutoLogout(p.auto_logout || '30m');
       setProfileNotifyIncidents(p.notify_incidents ?? true);
       setProfileNotifyBackups(p.notify_backups ?? true);
       setProfileNotifyLogins(p.notify_logins ?? true);
+      if (data.api_key_prefix) setAgentApiKeyPrefix(data.api_key_prefix);
       setProfileNotifyDigest(p.notify_digest ?? false);
       setProfileUpdatedAt(data.updated_at || null);
       if (data.server_time) setProfileClockOffset(new Date(data.server_time).getTime() - Date.now());
@@ -1760,10 +1966,14 @@ export default function App() {
         headers: getHeaders(true),
         body: JSON.stringify({ action, domain }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(`Error: ${data?.error || res.statusText}`);
+        return;
+      }
       showToast(data?.message || `Action '${action}' executed successfully for ${domain}`);
-    } catch (e) {
-      showToast(`Action '${action}' triggered for ${domain}`);
+    } catch (e: any) {
+      showToast(`Failed to execute '${action}' for ${domain}: ${e?.message || 'Network error'}`);
     }
   };
 
@@ -1801,15 +2011,109 @@ export default function App() {
     const baseDocRoot = `/var/www/html/${domainClean}`;
     const docRoot = newStack === 'laravel' ? `${baseDocRoot}/public` : baseDocRoot;
     const titleClean = newSiteTitle.trim() || `${domainClean} App`;
-    const dbNameClean = newSiteDbName.trim() || (newStack === 'wordpress' ? `wp_${domainClean.replace(/[^a-z0-9]/g, '_')}` : newStack === 'laravel' ? `lrv_${domainClean.replace(/[^a-z0-9]/g, '_')}` : `db_${domainClean.replace(/[^a-z0-9]/g, '_')}`);
-    const dbUserClean = newSiteDbUser.trim() || `${dbNameClean}_usr`;
-    const dbPassClean = newSiteDbPass.trim() || `Db#${Math.floor(1000 + Math.random() * 9000)}!Pass`;
+
+    // Resolve unified database & user selection (synced with Database Users & Privileges system)
+    let resolvedDbMode: 'new' | 'existing' | 'none' = 'new';
+    let resolvedDbEngine = 'mysql';
+    let resolvedDbHost = '127.0.0.1';
+    let resolvedDbPort = 3306;
+    let resolvedUserMode: 'new' | 'existing' = 'new';
+    let resolvedUserHost: 'localhost' | '%' = 'localhost';
+    let resolvedPrivileges = 'ALL PRIVILEGES';
+    let dbNameClean = newSiteDbName.trim() || `db_${domainClean.replace(/[^a-z0-9]/g, '_')}`;
+    let dbUserClean = newSiteDbUser.trim() || `${dbNameClean}_usr`;
+    let dbPassClean = newSiteDbPass.trim() || `Db#${Math.floor(1000 + Math.random() * 9000)}!Pass`;
+
+    if (newStack === 'wordpress' || newStack === 'laravel') {
+      resolvedDbMode = newStack === 'wordpress' && siteDbConfig.mode === 'none' ? 'new' : siteDbConfig.mode;
+      resolvedUserMode = siteDbConfig.userMode;
+      resolvedUserHost = siteDbConfig.userHost;
+      resolvedPrivileges = siteDbConfig.privileges || 'ALL PRIVILEGES';
+
+      if (resolvedDbMode === 'none') {
+        resolvedDbEngine = 'none';
+        resolvedDbPort = 0;
+        dbNameClean = '';
+        dbUserClean = '';
+        dbPassClean = '';
+      } else if (resolvedDbMode === 'existing') {
+        const chosenDb = databases.find((d) => d.name === siteDbConfig.existingDbName);
+        if (!chosenDb) {
+          showToast('Please select an existing database (or switch to Create New DB).');
+          return;
+        }
+        resolvedDbEngine = chosenDb.engine === 'postgresql' ? 'pgsql' : (chosenDb.engine || 'mysql');
+        resolvedDbHost = chosenDb.host || '127.0.0.1';
+        resolvedDbPort = chosenDb.port || (resolvedDbEngine === 'pgsql' ? 5432 : resolvedDbEngine === 'sqlite' ? 0 : 3306);
+        dbNameClean = chosenDb.name;
+
+        if (resolvedDbEngine === 'sqlite') {
+          dbUserClean = '';
+          dbPassClean = '';
+        } else if (siteDbConfig.userMode === 'existing') {
+          if (!siteDbConfig.existingUserKey) {
+            showToast('Please select an existing database user (or switch to Create New User).');
+            return;
+          }
+          const [u, h] = siteDbConfig.existingUserKey.split('|');
+          const foundUser = dbUsers.find((x) => x.username === u && x.host === h);
+          dbUserClean = u || chosenDb.username || '';
+          resolvedUserHost = (h as 'localhost' | '%') || 'localhost';
+          dbPassClean = foundUser?.password || chosenDb.password || '';
+        } else {
+          dbUserClean = siteDbConfig.username.trim() || `${dbNameClean}_usr`;
+          dbPassClean = siteDbConfig.password.trim() || `Db#${Math.floor(10000 + Math.random() * 90000)}!Pass`;
+        }
+      } else {
+        // Create New DB
+        resolvedDbEngine = newStack === 'wordpress' ? 'mysql' : siteDbConfig.engine;
+        resolvedDbHost = siteDbConfig.host.trim() || '127.0.0.1';
+        if (resolvedDbEngine === 'sqlite') {
+          resolvedDbPort = 0;
+          dbNameClean = `${baseDocRoot}/database/database.sqlite`;
+          dbUserClean = '';
+          dbPassClean = '';
+        } else {
+          resolvedDbPort = siteDbConfig.port || (resolvedDbEngine === 'pgsql' ? 5432 : 3306);
+          const prefix = newStack === 'wordpress' ? 'wp_' : 'lrv_';
+          dbNameClean = siteDbConfig.dbName.trim() || `${prefix}${domainClean.replace(/[^a-z0-9]/g, '_')}`;
+          if (siteDbConfig.userMode === 'existing') {
+            if (!siteDbConfig.existingUserKey) {
+              showToast('Please select an existing database user (or switch to Create New User).');
+              return;
+            }
+            const [u, h] = siteDbConfig.existingUserKey.split('|');
+            const foundUser = dbUsers.find((x) => x.username === u && x.host === h);
+            dbUserClean = u || '';
+            resolvedUserHost = (h as 'localhost' | '%') || 'localhost';
+            dbPassClean = foundUser?.password || '';
+          } else {
+            dbUserClean = siteDbConfig.username.trim() || `${dbNameClean}_usr`;
+            dbPassClean = siteDbConfig.password.trim() || `Db#${Math.floor(10000 + Math.random() * 90000)}!Pass`;
+          }
+        }
+      }
+    }
+
     const adminUserClean = newAdminUser.trim() || 'admin_wp';
     const adminPassClean = newAdminPass.trim() || `Wp#${Math.floor(1000 + Math.random() * 9000)}!Pass`;
     const adminEmailClean = newAdminEmail.trim() || `admin@${domainClean}`;
 
     const nginxCfg = generateNginxConfig(domainClean, baseDocRoot, newStack, newPhp, newAppPort);
-    const envCfg = generateEnvFileContent(domainClean, titleClean, newStack, dbNameClean, dbUserClean, dbPassClean, '127.0.0.1', newAppKey, newAppPort);
+    const envCfg = generateEnvFileContent(
+      domainClean,
+      titleClean,
+      newStack,
+      dbNameClean,
+      dbUserClean,
+      dbPassClean,
+      resolvedDbHost,
+      newAppKey,
+      newAppPort,
+      resolvedDbEngine,
+      resolvedDbPort,
+      resolvedDbMode
+    );
     const systemdCfg = generateSystemdContent(domainClean, baseDocRoot, newStack, newEntryScript, newAppPort);
     const fpmCfg = generateFPMPoolContent(domainClean, newPhp);
     const deployCfg = generateDeployScriptContent(domainClean, baseDocRoot);
@@ -1824,8 +2128,8 @@ export default function App() {
       ssl_enabled: newSsl,
       ssl_provider: 'letsencrypt',
       ssl_auto_renew: true,
-      ssl_issuer: "Let's Encrypt Authority X3",
-      ssl_expires_at: '2026-12-31 23:59:59',
+      ssl_issuer: '',
+      ssl_expires_at: '',
       force_https: true,
       hsts_enabled: true,
       linked_db_name: dbNameClean,
@@ -1838,7 +2142,13 @@ export default function App() {
       db_name: dbNameClean,
       db_user: dbUserClean,
       db_pass: dbPassClean,
-      db_host: '127.0.0.1',
+      db_host: resolvedDbHost,
+      db_port: resolvedDbPort,
+      db_engine: resolvedDbEngine,
+      db_mode: resolvedDbMode,
+      db_user_mode: resolvedUserMode,
+      db_user_host: resolvedUserHost,
+      db_privileges: resolvedPrivileges,
       app_key: newAppKey,
       node_version: newNodeVersion,
       python_version: newPythonVersion,
@@ -1853,66 +2163,37 @@ export default function App() {
       security: { domain_name: domainClean, waf_enabled: true, block_sqli: true, block_xss: true, force_https: true, hsts_enabled: true, hotlink_protection: true, basic_auth_enabled: false },
     };
 
-    if (newStack === 'wordpress' || newStack === 'laravel') {
+    if ((newStack === 'wordpress' || (newStack === 'laravel' && resolvedDbMode === 'new')) && dbNameClean) {
+      const storeEng = resolvedDbEngine === 'pgsql' ? 'postgresql' : resolvedDbEngine === 'sqlite' ? 'sqlite' : 'mysql';
+      const uri =
+        storeEng === 'sqlite'
+          ? `file://${dbNameClean}`
+          : `${storeEng}://${dbUserClean}:${dbPassClean}@${resolvedDbHost}:${resolvedDbPort}/${dbNameClean}`;
       const newDbItem: DatabaseItem = {
         id: Date.now() + 1,
         name: dbNameClean,
-        engine: 'mysql',
-        host: '127.0.0.1',
-        port: 3306,
+        engine: storeEng as DatabaseItem['engine'],
+        host: resolvedDbHost,
+        port: resolvedDbPort,
         charset: 'utf8mb4',
         collate: 'utf8mb4_unicode_ci',
         username: dbUserClean,
-        connection_uri: `mysql://${dbUserClean}:${dbPassClean}@127.0.0.1:3306/${dbNameClean}`,
+        connection_uri: uri,
         size_mb: 0.1,
         status: 'active',
       };
       setDatabases((prev) => [newDbItem, ...prev]);
     }
 
-    // Launch Preloader & Progress Tracker
+    // Launch Real Provisioning Progress Tracker (no fabricated intermediate steps)
     setIsProvisioningWebsite(true);
-    setProvisionProgress(15);
+    setProvisionProgress(25);
     setProvisionStep(1);
-    setProvisionStepText(`Validating host parameters and DNS records for ${domainClean}...`);
+    setProvisionStepText(`Provisioning ${domainClean} (${newStack.toUpperCase()}) on host server...`);
     setProvisionLogs([
-      `[PROVISION] Initializing automated provisioning engine for ${domainClean}`,
-      `[PROVISION] Target stack: ${newStack.toUpperCase()} | Runtime: ${newPhp} | Port: ${newAppPort}`,
-      `[STEP 1/5] Domain format and local virtual resolver verified`,
+      `[PROVISION] Submitting provisioning request for ${domainClean} (${newStack.toUpperCase()})...`,
     ]);
     setProvisionError(null);
-
-    let currentPct = 15;
-    const progressTimer = setInterval(() => {
-      currentPct += Math.floor(Math.random() * 6) + 3;
-      if (currentPct > 88) currentPct = 88;
-      setProvisionProgress(currentPct);
-
-      if (currentPct >= 35 && currentPct < 55) {
-        setProvisionStep(2);
-        setProvisionStepText(`Allocating document root directory and permissions...`);
-        setProvisionLogs((prev) => {
-          const msg = `[STEP 2/5] Created web directory: ${docRoot} (permissions: 0755, www-data)`;
-          return prev.includes(msg) ? prev : [...prev, msg];
-        });
-      } else if (currentPct >= 55 && currentPct < 75) {
-        setProvisionStep(3);
-        setProvisionStepText(newStack === 'wordpress' || newStack === 'laravel' ? `Setting up database credentials and user grants for ${dbNameClean}...` : `Configuring reverse proxy & service isolation...`);
-        setProvisionLogs((prev) => {
-          const msg = newStack === 'wordpress' || newStack === 'laravel'
-            ? `[STEP 3/5] Provisioned MySQL database ${dbNameClean} for user ${dbUserClean}`
-            : `[STEP 3/5] Configured reverse proxy bindings on port ${newAppPort}`;
-          return prev.includes(msg) ? prev : [...prev, msg];
-        });
-      } else if (currentPct >= 75) {
-        setProvisionStep(4);
-        setProvisionStepText(`Generating Nginx virtual host & PHP-FPM socket pool...`);
-        setProvisionLogs((prev) => {
-          const msg = `[STEP 4/5] Generated Nginx server block /etc/nginx/sites-available/${domainClean}.conf`;
-          return prev.includes(msg) ? prev : [...prev, msg];
-        });
-      }
-    }, 350);
 
     try {
       const res = await fetch(`${API_BASE}/api/v1/websites`, {
@@ -1920,8 +2201,7 @@ export default function App() {
         headers: getHeaders(true),
         body: JSON.stringify(createdSite),
       });
-      clearInterval(progressTimer);
-      const resData = await res.json();
+      const resData = await res.json().catch(() => ({}));
 
       if (!res.ok) {
         setProvisionProgress(100);
@@ -1940,12 +2220,13 @@ export default function App() {
       setProvisionLogs((prev) => [
         ...prev,
         ...serverSteps.map((s: string) => `[SYSTEM] ${s}`),
-        `[SUCCESS] Website ${domainClean} is live and ready for production traffic!`,
+        `[SUCCESS] Website ${domainClean} provisioned.`,
       ]);
 
       const finalSite = resData.data || createdSite;
       setWebsites((prev) => [finalSite, ...prev.filter((s) => s.domain_name !== finalSite.domain_name)]);
       setNewlyCreatedSite(finalSite);
+      refreshDatabasesAndUsers();
 
       setTimeout(() => {
         setIsProvisioningWebsite(false);
@@ -1954,9 +2235,8 @@ export default function App() {
         setShowSiteReadyModal(true);
         setActiveConfigTab('nginx');
         showToast(resData?.message || `Website ${domainClean} created & provisioned!`);
-      }, 850);
+      }, 650);
     } catch (err: any) {
-      clearInterval(progressTimer);
       setProvisionProgress(100);
       const errMsg = err?.message || 'Network error communicating with control panel API';
       setProvisionError(errMsg);
@@ -1967,10 +2247,22 @@ export default function App() {
 
   const handleDeleteWebsite = async (id: number, domain: string) => {
     if (!confirm(`Are you sure you want to delete website ${domain}?`)) return;
-    setWebsites((prev) => prev.filter((s) => s.id !== id));
-    if (activeManageSite?.id === id) setActiveManageSite(null);
-    fetch(`${API_BASE}/api/v1/websites?id=${id}&domain=${domain}`, { method: 'DELETE', headers: getHeaders() }).catch(() => null);
-    showToast(`Website ${domain} deleted.`);
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/websites?id=${id}&domain=${encodeURIComponent(domain)}`, {
+        method: 'DELETE',
+        headers: getHeaders(),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        showToast(`Failed to delete ${domain}: ${errData.error || res.statusText}`);
+        return;
+      }
+      setWebsites((prev) => prev.filter((s) => s.id !== id));
+      if (activeManageSite?.id === id) setActiveManageSite(null);
+      showToast(`Website ${domain} deleted.`);
+    } catch (err: any) {
+      showToast(`Failed to delete ${domain}: ${err?.message || 'Network error'}`);
+    }
   };
 
   const handleToggleWebsiteStatus = async (site: Website) => {
@@ -2016,12 +2308,52 @@ export default function App() {
     }
   };
 
+  const refreshDatabasesAndUsers = async () => {
+    setDbUsersLoading(true);
+    try {
+      const [dbRes, userRes] = await Promise.all([
+        fetch(`${API_BASE}/api/v1/databases`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(`${API_BASE}/api/v1/databases/users`, { headers: getHeaders() }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      if (dbRes?.data) setDatabases(dbRes.data);
+      if (userRes?.data) setDbUsers(userRes.data);
+    } finally {
+      setDbUsersLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isLoggedIn || activeTab !== 'databases') return;
+    refreshDatabasesAndUsers();
+  }, [isLoggedIn, activeTab]);
+
   const handleCreateDatabase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newDbName) return;
+    if (!newDbName.trim()) return;
 
-    const dbNameClean = newDbName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
-    const dbUserClean = newDbUser ? newDbUser.toLowerCase() : `${dbNameClean}_user`;
+    const dbNameClean = newDbName.toLowerCase().trim().replace(/[^a-z0-9_]/g, '_');
+    const isSqlEngine = newDbEngine === 'mysql' || newDbEngine === 'mariadb' || newDbEngine === 'postgresql';
+
+    let resolvedUser = '';
+    let resolvedPass = '';
+    let resolvedUserHost = newDbUserHost;
+    if (isSqlEngine) {
+      if (newDbUserMode === 'existing') {
+        if (!newDbExistingUser) {
+          showToast('Please select an existing database user (or choose Create New User).');
+          return;
+        }
+        const [u, h] = newDbExistingUser.split('|');
+        resolvedUser = u || '';
+        resolvedUserHost = (h as 'localhost' | '%') || 'localhost';
+      } else if (newDbUserMode === 'new') {
+        resolvedUser = newDbUser.trim() ? newDbUser.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_') : `${dbNameClean}_user`;
+        resolvedPass = newDbPass.trim() || `Db#${Math.floor(10000 + Math.random() * 90000)}!Pass`;
+      }
+    } else {
+      resolvedUser = newDbUser.trim() || `${dbNameClean}_user`;
+      resolvedPass = newDbPass.trim();
+    }
 
     let defaultPort = 3306;
     if (newDbEngine === 'postgresql') defaultPort = 5432;
@@ -2029,237 +2361,114 @@ export default function App() {
     if (newDbEngine === 'redis') defaultPort = 6379;
     if (newDbEngine === 'sqlite') defaultPort = 0;
 
-    let uri = `${newDbEngine}://${dbUserClean}:${newDbPass}@${newDbHost}:${defaultPort}/${dbNameClean}`;
-    if (newDbEngine === 'redis') uri = `redis://:${newDbPass}@${newDbHost}:${defaultPort}/0`;
+    let uri = `${newDbEngine}://${resolvedUser}:${resolvedPass}@${newDbHost}:${defaultPort}/${dbNameClean}`;
+    if (newDbEngine === 'redis') uri = `redis://:${resolvedPass}@${newDbHost}:${defaultPort}/0`;
     if (newDbEngine === 'sqlite') uri = `file:///var/www/html/db/${dbNameClean}.sqlite`;
 
-    const createdDb: DatabaseItem = {
-      id: Date.now(),
+    const payload = {
       name: dbNameClean,
       engine: newDbEngine,
       host: newDbHost,
       port: defaultPort,
       charset: 'utf8mb4',
       collate: 'utf8mb4_unicode_ci',
-      username: dbUserClean,
+      username: resolvedUser,
+      password: resolvedPass,
+      user_mode: isSqlEngine ? newDbUserMode : 'new',
+      user_host: resolvedUserHost,
+      privileges: newDbPrivileges,
       connection_uri: uri,
       size_mb: 0.1,
       status: 'active',
     };
 
-    setDatabases((prev) => [createdDb, ...prev]);
-    fetch(`${API_BASE}/api/v1/databases`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(createdDb),
-    }).catch(() => null);
-
-    setNewDbName('');
-    setNewDbUser('');
-    setShowAddDbModal(false);
-    showToast(`Database ${dbNameClean} created!`);
-  };
-
-  const handleDeleteDatabase = async (id: number, name: string) => {
-    if (!confirm(`Are you sure you want to drop database "${name}"? This cannot be undone.`)) return;
-    setDatabases((prev) => prev.filter((d) => d.id !== id && d.name !== name));
-    fetch(`${API_BASE}/api/v1/databases?id=${id}&name=${encodeURIComponent(name)}`, { method: 'DELETE' }).catch(() => null);
-    showToast(`Database "${name}" dropped successfully.`);
-  };
-
-  const handleAddCronJob = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newCronCmd || !activeManageSite) return;
-
-    const newJob: CronJob = {
-      id: Date.now(),
-      domain_name: activeManageSite.domain_name,
-      schedule: newCronSchedule,
-      command: newCronCmd,
-      active: true,
-      last_run: 'Just now',
-    };
-
-    setSiteCronJobs((prev) => [newJob, ...prev]);
-    fetch(`${API_BASE}/api/v1/website/cron`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newJob),
-    }).catch(() => null);
-
-    setNewCronCmd('');
-    showToast('Scheduled cron job created.');
-  };
-
-  const handleDeleteCronJob = (id: number) => {
-    setSiteCronJobs((prev) => prev.filter((j) => j.id !== id));
-    fetch(`${API_BASE}/api/v1/website/cron?id=${id}`, { method: 'DELETE' }).catch(() => null);
-    showToast('Cron job removed.');
-  };
-
-  // ---------------- File Manager (real filesystem backed) ----------------
-  const fmHeaders = (json = false): Record<string, string> => {
-    const h: Record<string, string> = {};
-    const token = localStorage.getItem('hz_token');
-    if (token) h['Authorization'] = `Bearer ${token}`;
-    h['X-API-Key'] = localStorage.getItem('hz_api_key') || 'hz_agent_secret_key_2026';
-    if (json) h['Content-Type'] = 'application/json';
-    return h;
-  };
-
-  const loadFiles = async (domain: string, path: string) => {
-    setFmLoading(true);
-    setFmError(null);
     try {
-      const res = await fetch(`${API_BASE}/api/v1/website/files?domain=${encodeURIComponent(domain)}&path=${encodeURIComponent(path)}`, { headers: fmHeaders() });
-      const data = await res.json();
-      if (!res.ok) {
-        setFmError(data?.error || `Request failed (${res.status})`);
-        setSiteFiles([]);
-      } else {
-        setSiteFiles(data.data || []);
-        setFmPath(data.path || '');
-        setFmRoot(data.root || '');
-        setFmIsWP(!!data.wordpress);
-      }
-    } catch (e) {
-      setFmError('Cannot reach the panel API.');
-    } finally {
-      setFmLoading(false);
-    }
-  };
-
-  const fmRequest = async (body: Record<string, unknown>, okMsg?: string): Promise<boolean> => {
-    if (!activeManageSite) return false;
-    try {
-      const res = await fetch(`${API_BASE}/api/v1/website/files`, {
+      const res = await fetch(`${API_BASE}/api/v1/databases`, {
         method: 'POST',
-        headers: fmHeaders(true),
-        body: JSON.stringify({ domain: activeManageSite.domain_name, ...body }),
+        headers: getHeaders(true),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         showToast(`Error: ${data?.error || res.status}`);
-        return false;
+        return;
       }
-      if (okMsg || data?.message) showToast(okMsg || data.message);
-      return true;
-    } catch (e) {
-      showToast('Error: cannot reach the panel API');
-      return false;
+      setNewDbName('');
+      setNewDbUser('');
+      setNewDbExistingUser('');
+      setShowAddDbModal(false);
+      showToast(`Database "${dbNameClean}" created successfully!`);
+      refreshDatabasesAndUsers();
+    } catch {
+      showToast('Error: could not reach server API');
     }
   };
 
-  const fmRefresh = () => activeManageSite && loadFiles(activeManageSite.domain_name, fmPath);
-
-  const handleOpenFileItem = (file: FileItem) => {
-    if (!activeManageSite) return;
-    if (file.is_dir) loadFiles(activeManageSite.domain_name, file.path);
-    else handleEditFileView(file.path);
-  };
-
-  const handleFmUp = () => {
-    if (!activeManageSite || !fmPath || fmPath === fmRoot) return;
-    loadFiles(activeManageSite.domain_name, fmPath.substring(0, fmPath.lastIndexOf('/')) || fmRoot);
-  };
-
-  const handleEditFileView = async (path: string) => {
-    if (!activeManageSite) return;
+  const handleDeleteDatabase = async (id: number, name: string) => {
+    if (!confirm(`Are you sure you want to drop database "${name}"? Assigned users will be kept, but all tables and data in "${name}" will be permanently deleted.`)) return;
     try {
-      const res = await fetch(`${API_BASE}/api/v1/website/files?domain=${encodeURIComponent(activeManageSite.domain_name)}&path=${encodeURIComponent(path)}`, { headers: fmHeaders() });
-      const data = await res.json();
+      const res = await fetch(`${API_BASE}/api/v1/databases?id=${id}&name=${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+        headers: getHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         showToast(`Error: ${data?.error || res.status}`);
         return;
       }
-      setEditingFile({ path, content: data.content ?? '' });
-    } catch (e) {
-      showToast('Error: cannot open file');
+      showToast(`Database "${name}" dropped successfully.`);
+      refreshDatabasesAndUsers();
+    } catch {
+      showToast('Error: failed to drop database');
     }
   };
 
-  const handleSaveFileContent = async () => {
-    if (!editingFile) return;
-    const ok = await fmRequest({ path: editingFile.path, content: editingFile.content, action: 'save' }, `Saved ${editingFile.path}`);
-    if (ok) {
-      setEditingFile(null);
-      fmRefresh();
-    }
-  };
+  const handleAddCronJob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCronCmd || !activeManageSite) return;
 
-  const handleNewFile = async () => {
-    const name = window.prompt('New file name:');
-    if (!name) return;
-    if (await fmRequest({ action: 'create', path: `${fmPath}/${name}` })) fmRefresh();
-  };
+    const payload = {
+      domain_name: activeManageSite.domain_name,
+      schedule: newCronSchedule,
+      command: newCronCmd,
+      active: true,
+    };
 
-  const handleNewFolder = async () => {
-    const name = window.prompt('New folder name:');
-    if (!name) return;
-    if (await fmRequest({ action: 'mkdir', path: `${fmPath}/${name}` })) fmRefresh();
-  };
-
-  const handleRenameFile = async (file: FileItem) => {
-    const name = window.prompt('Rename to:', file.name);
-    if (!name || name === file.name) return;
-    if (await fmRequest({ action: 'rename', path: file.path, new_name: name })) fmRefresh();
-  };
-
-  const handleChmodFile = async (file: FileItem) => {
-    const perm = window.prompt('Permissions (octal):', file.permissions);
-    if (!perm) return;
-    if (await fmRequest({ action: 'chmod', path: file.path, permissions: perm })) fmRefresh();
-  };
-
-  const handleDeleteFile = async (file: FileItem) => {
-    if (!window.confirm(`Delete ${file.is_dir ? 'folder' : 'file'} "${file.name}"${file.is_dir ? ' and all its contents' : ''}?`)) return;
-    if (await fmRequest({ action: 'delete', path: file.path })) fmRefresh();
-  };
-
-  const handleDownloadSiteFile = async (file: FileItem) => {
-    if (!activeManageSite) return;
     try {
-      const res = await fetch(`${API_BASE}/api/v1/website/files?domain=${encodeURIComponent(activeManageSite.domain_name)}&path=${encodeURIComponent(file.path)}&download=1`, { headers: fmHeaders() });
+      const res = await fetch(`${API_BASE}/api/v1/website/cron`, {
+        method: 'POST',
+        headers: getHeaders(true),
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        showToast('Error: download failed');
+        showToast(`Failed to create cron job: ${data.error || res.statusText}`);
         return;
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = file.name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch (e) {
-      showToast('Error: download failed');
+      setSiteCronJobs((prev) => [data, ...prev]);
+      setNewCronCmd('');
+      showToast('Scheduled cron job created.');
+    } catch (err: any) {
+      showToast(`Error creating cron job: ${err?.message || 'Network error'}`);
     }
   };
 
-  const handleUploadFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!activeManageSite || !e.target.files || e.target.files.length === 0) return;
-    const form = new FormData();
-    form.append('domain', activeManageSite.domain_name);
-    form.append('path', fmPath);
-    Array.from(e.target.files).forEach((f) => form.append('files', f));
+  const handleDeleteCronJob = async (id: number) => {
+    const domain = activeManageSite?.domain_name || '';
     try {
-      const res = await fetch(`${API_BASE}/api/v1/website/files`, { method: 'POST', headers: fmHeaders(), body: form });
-      const data = await res.json().catch(() => ({}));
-      showToast(res.ok ? data.message || 'Uploaded' : `Error: ${data?.error || res.status}`);
-      if (res.ok) fmRefresh();
-    } catch (err) {
-      showToast('Error: upload failed');
-    }
-    e.target.value = '';
-  };
-
-  const handleInstallWordPress = async () => {
-    if (!window.confirm('Download the latest WordPress core into this site? Existing files are kept.')) return;
-    showToast('Downloading WordPress core...');
-    if (await fmRequest({ action: 'install_wordpress', path: '' })) {
-      if (activeManageSite) loadFiles(activeManageSite.domain_name, '');
+      const res = await fetch(
+        `${API_BASE}/api/v1/website/cron?id=${id}&domain=${encodeURIComponent(domain)}`,
+        { method: 'DELETE', headers: getHeaders() }
+      );
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        showToast(`Failed to remove cron job: ${data.error || res.statusText}`);
+        return;
+      }
+      setSiteCronJobs((prev) => prev.filter((j) => j.id !== id));
+      showToast('Cron job removed.');
+    } catch (err: any) {
+      showToast(`Error removing cron job: ${err?.message || 'Network error'}`);
     }
   };
 
@@ -2282,7 +2491,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 font-sans flex flex-col">
+    <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 font-sans flex flex-col">
       {/* Toast Notification */}
       {actionSuccessMsg && (
         <div className="fixed top-5 right-5 z-50 bg-emerald-500/90 text-white px-5 py-3 rounded-xl shadow-2xl backdrop-blur-md border border-emerald-400/30 flex items-center gap-3 animate-slide-in">
@@ -2310,25 +2519,10 @@ export default function App() {
           </div>
         </div>
 
-        {/* Environment Mode Switcher */}
-        <div className="flex items-center gap-3 bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-800">
-          <span className="text-xs text-slate-400 font-medium hidden sm:inline">Mode:</span>
-          <button
-            onClick={() => setEnvMode('vps')}
-            className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-              envMode === 'vps' ? 'bg-cyan-500 text-slate-950 shadow-md' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            VPS / Dedicated (Kernel FIM)
-          </button>
-          <button
-            onClick={() => setEnvMode('shared')}
-            className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-              envMode === 'shared' ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Shared Hosting (PHP SDK)
-          </button>
+        {/* Live Production Status Indicator */}
+        <div className="hidden lg:flex items-center gap-2 bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-800 text-xs font-mono">
+          <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+          <span className="text-slate-300">Production Control Plane</span>
         </div>
 
         {/* User Profile & Action Controls */}
@@ -2364,6 +2558,25 @@ export default function App() {
           </button>
 
           <button
+            type="button"
+            onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+            title={theme === 'light' ? 'Switch to Dark Theme' : 'Switch to Light Theme'}
+            className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-slate-200 px-3 py-1.5 rounded-xl border border-slate-800 text-xs font-semibold cursor-pointer transition-all shadow-sm"
+          >
+            {theme === 'light' ? (
+              <>
+                <Moon className="w-3.5 h-3.5 text-indigo-400" />
+                <span className="hidden sm:inline">Dark</span>
+              </>
+            ) : (
+              <>
+                <Sun className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden sm:inline">Light</span>
+              </>
+            )}
+          </button>
+
+          <button
             onClick={() => openAddWebsiteModal()}
             className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold px-3.5 py-1.5 rounded-xl text-xs transition-all shadow-lg shadow-cyan-500/25 flex items-center gap-1.5 cursor-pointer"
           >
@@ -2376,81 +2589,93 @@ export default function App() {
           {/* Interactive User Profile Card & Dropdown Menu */}
           <div className="relative">
             <button
+              type="button"
               onClick={() => setShowUserDropdown(!showUserDropdown)}
-              className="flex items-center gap-2.5 bg-slate-950/80 hover:bg-slate-800 px-3 py-1 rounded-xl border border-slate-800 transition-all cursor-pointer shadow-sm group"
+              className="flex items-center gap-2.5 bg-slate-950/80 hover:bg-slate-800 px-3 py-1 rounded-xl border border-slate-800 transition-all cursor-pointer shadow-sm group focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/40"
             >
-              <img
-                src="https://api.dicebear.com/7.x/avataaars/svg?seed=Admin"
-                alt="User Avatar"
-                className="w-7 h-7 rounded-full bg-slate-800 border border-slate-700 shadow-sm"
-              />
+              <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-cyan-500 to-indigo-600 flex items-center justify-center text-slate-950 font-extrabold text-xs shrink-0">
+                {(profileUsername || loginUser || 'A').charAt(0).toUpperCase()}
+              </div>
               <div className="hidden md:block text-left text-[11px]">
-                <p className="font-bold text-white leading-tight flex items-center gap-1">
-                  <span>Super Admin</span>
+                <p className="font-bold text-white leading-tight flex items-center gap-1 whitespace-nowrap">
+                  <span>{profileName || profileUsername || loginUser || 'Administrator'}</span>
                   <ChevronRight className={`w-3 h-3 text-slate-400 transition-transform ${showUserDropdown ? 'rotate-90' : ''}`} />
                 </p>
-                <p className="text-[10px] text-emerald-400 font-mono flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span> 2FA ACTIVE
+                <p className={`text-[10px] font-mono flex items-center gap-1 whitespace-nowrap ${profileAccount?.twoFactorEnabled ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${profileAccount?.twoFactorEnabled ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
+                  {profileAccount?.twoFactorEnabled ? '2FA ACTIVE' : '2FA NOT SET'}
                 </p>
               </div>
-              <Unlock className="w-4 h-4 text-slate-400 group-hover:text-rose-400 transition-colors hidden sm:block ml-1" />
+              <Unlock className="w-4 h-4 text-slate-400 group-hover:text-rose-400 transition-colors hidden sm:block ml-0.5 shrink-0" />
             </button>
+
+            {/* Click-outside backdrop */}
+            {showUserDropdown && (
+              <div
+                className="fixed inset-0 z-40"
+                onClick={() => setShowUserDropdown(false)}
+              />
+            )}
 
             {/* Profile Dropdown Menu */}
             {showUserDropdown && (
-              <div className="absolute right-0 mt-2 w-72 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-4 space-y-3 z-50 backdrop-blur-xl animate-scale-up">
+              <div className="absolute right-0 mt-2.5 w-80 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-3.5 space-y-3 z-50 backdrop-blur-xl animate-scale-up">
                 {/* Profile Header Summary */}
                 <div className="flex items-center gap-3 pb-3 border-b border-slate-800/80">
-                  <img
-                    src="https://api.dicebear.com/7.x/avataaars/svg?seed=Admin"
-                    alt="User Avatar"
-                    className="w-11 h-11 rounded-2xl bg-slate-950 border border-indigo-500/30 p-0.5"
-                  />
-                  <div className="space-y-0.5 overflow-hidden">
-                    <div className="flex items-center gap-1.5">
-                      <h4 className="font-extrabold text-white text-sm truncate">Super Admin</h4>
-                      <span className="bg-purple-500/20 text-purple-300 text-[9px] font-bold px-1.5 py-0.5 rounded border border-purple-500/30 uppercase">
-                        OWNER
+                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-cyan-500 to-indigo-600 flex items-center justify-center text-slate-950 font-extrabold text-base shrink-0">
+                    {(profileUsername || loginUser || 'A').charAt(0).toUpperCase()}
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <h4 className="font-extrabold text-white text-sm truncate">{profileName || profileUsername || loginUser || 'Administrator'}</h4>
+                      <span className="bg-purple-500/15 text-purple-300 text-[9px] font-bold px-1.5 py-0.5 rounded-md border border-purple-500/30 uppercase shrink-0">
+                        {(profileAccount?.role || 'admin').toUpperCase()}
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-400 truncate">{profileEmail || `${profileAccount?.username || 'admin'}@localhost`}</p>
-                    <span className="text-[10px] text-emerald-400 font-mono flex items-center gap-1 pt-0.5">
-                      <ShieldCheck className="w-3 h-3 text-emerald-400" /> 2FA Authenticated
+                    <p className="text-[11px] text-slate-400 truncate">{profileEmail || profileAccount?.username || loginUser}</p>
+                    <span className={`text-[10px] font-mono flex items-center gap-1 pt-0.5 ${profileAccount?.twoFactorEnabled ? 'text-emerald-400' : 'text-amber-400'}`}>
+                      <ShieldCheck className="w-3 h-3 shrink-0" /> {profileAccount?.twoFactorEnabled ? '2FA Enabled' : '2FA Recommended'}
                     </span>
                   </div>
                 </div>
 
-                {/* Session Details */}
-                <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800/60 text-[11px] font-mono text-slate-400 space-y-1">
-                  <div className="flex justify-between">
-                    <span>Active IP:</span>
-                    <strong className="text-slate-200">{userSessions.find(s => s.is_current)?.ip_address || '127.0.0.1'}</strong>
+                {/* Compact Session Details */}
+                <div className="bg-slate-950/80 px-3 py-2 rounded-xl border border-slate-800/70 text-[11px] font-mono text-slate-400 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Active IP</span>
+                    <strong className="text-slate-200">{userSessions.find(s => s.is_current)?.ip_address || '—'}</strong>
                   </div>
-                  <div className="flex justify-between">
-                    <span>Session Token:</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Session Auth</span>
                     <strong className="text-cyan-400">JWT Bearer</strong>
                   </div>
                 </div>
 
-                {/* Menu Actions */}
-                <div className="space-y-1 pt-1">
+                {/* Clean Single-Line Menu Actions */}
+                <div className="space-y-0.5">
                   <button
+                    type="button"
                     onClick={() => {
                       setShowUserDropdown(false);
                       setActiveTab('profile');
                       setActiveManageSite(null);
                       setActiveManageDb(null);
                     }}
-                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer"
+                    className="w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer text-left"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <UserCheck className="w-4 h-4 text-cyan-400" />
-                      <span className="whitespace-nowrap">Profile & Settings</span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-cyan-500/10 flex items-center justify-center shrink-0">
+                        <UserCheck className="w-3.5 h-3.5 text-cyan-400" />
+                      </span>
+                      <span className="truncate">Profile &amp; Settings</span>
                     </div>
-                    <span className="text-[10px] bg-cyan-500/10 text-cyan-400 px-1.5 py-0.5 rounded font-mono font-bold border border-cyan-500/20">OWNER</span>
+                    <span className="text-[10px] bg-cyan-500/10 text-cyan-400 px-2 py-0.5 rounded-md font-mono font-bold border border-cyan-500/20 whitespace-nowrap shrink-0">
+                      OWNER
+                    </span>
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
                       setShowUserDropdown(false);
                       setActiveTab('profile');
@@ -2458,15 +2683,21 @@ export default function App() {
                       setActiveManageSite(null);
                       setActiveManageDb(null);
                     }}
-                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer group"
+                    className="w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer text-left"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <Globe className="w-4 h-4 text-cyan-400 group-hover:rotate-12 transition-transform" />
-                      <span className="whitespace-nowrap">Custom Domain (Panel)</span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-cyan-500/10 flex items-center justify-center shrink-0">
+                        <Globe className="w-3.5 h-3.5 text-cyan-400" />
+                      </span>
+                      <span className="truncate">Panel Domain &amp; SSL</span>
                     </div>
-                    <span className="text-[10px] bg-cyan-500/20 text-cyan-300 px-1.5 py-0.5 rounded font-mono font-bold border border-cyan-500/30">CLOUDPANEL</span>
+                    <span className="text-[10px] bg-cyan-500/15 text-cyan-300 px-2 py-0.5 rounded-md font-mono font-bold border border-cyan-500/30 whitespace-nowrap shrink-0">
+                      SSL
+                    </span>
                   </button>
+
                   <button
+                    type="button"
                     onClick={() => {
                       setShowUserDropdown(false);
                       setActiveTab('team');
@@ -2475,16 +2706,21 @@ export default function App() {
                       setActiveManageDb(null);
                       fetchSecurityAndTeamData();
                     }}
-                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer"
+                    className="w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer text-left"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <Users className="w-4 h-4 text-cyan-400" />
-                      <span>Team Members & RBAC</span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-sky-500/10 flex items-center justify-center shrink-0">
+                        <Users className="w-3.5 h-3.5 text-sky-400" />
+                      </span>
+                      <span className="truncate">Team &amp; RBAC</span>
                     </div>
-                    <span className="text-[10px] bg-slate-800 px-1.5 py-0.5 rounded text-slate-400 font-mono">{teamMembers.length} Members</span>
+                    <span className="text-[10px] bg-slate-800 px-2 py-0.5 rounded-md text-slate-400 font-mono whitespace-nowrap shrink-0">
+                      {teamMembers.length}
+                    </span>
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
                       setShowUserDropdown(false);
                       setActiveTab('security');
@@ -2493,16 +2729,21 @@ export default function App() {
                       setActiveManageDb(null);
                       fetchSecurityAndTeamData();
                     }}
-                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer"
+                    className="w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer text-left"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                      <span>Security & WAF Hardening</span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-emerald-500/10 flex items-center justify-center shrink-0">
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      </span>
+                      <span className="truncate">Security &amp; WAF</span>
                     </div>
-                    <span className="text-[10px] bg-emerald-500/10 text-emerald-400 px-1.5 py-0.5 rounded font-mono font-bold">WAF ACTIVE</span>
+                    <span className="inline-flex items-center gap-1 text-[10px] bg-emerald-500/10 text-emerald-400 px-2 py-0.5 rounded-md font-mono font-bold border border-emerald-500/20 whitespace-nowrap shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" /> Active
+                    </span>
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
                       setShowUserDropdown(false);
                       setActiveTab('team');
@@ -2511,16 +2752,21 @@ export default function App() {
                       setActiveManageDb(null);
                       fetchSecurityAndTeamData();
                     }}
-                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer"
+                    className="w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer text-left"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <Key className="w-4 h-4 text-amber-400" />
-                      <span>Active Team Sessions</span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-amber-500/10 flex items-center justify-center shrink-0">
+                        <Key className="w-3.5 h-3.5 text-amber-400" />
+                      </span>
+                      <span className="truncate">Active Sessions</span>
                     </div>
-                    <span className="text-[10px] bg-slate-800 px-1.5 py-0.5 rounded text-slate-400 font-mono">{userSessions.length} Devices</span>
+                    <span className="text-[10px] bg-slate-800 px-2 py-0.5 rounded-md text-slate-400 font-mono whitespace-nowrap shrink-0">
+                      {userSessions.length}
+                    </span>
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
                       setShowUserDropdown(false);
                       setActiveTab('security');
@@ -2529,30 +2775,37 @@ export default function App() {
                       setActiveManageDb(null);
                       fetchSecurityAndTeamData();
                     }}
-                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer"
+                    className="w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white hover:bg-slate-800 transition-all cursor-pointer text-left"
                   >
-                    <div className="flex items-center gap-2.5">
-                      <FileText className="w-4 h-4 text-indigo-400" />
-                      <span>Live Security Audit Logs</span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-indigo-500/10 flex items-center justify-center shrink-0">
+                        <FileText className="w-3.5 h-3.5 text-indigo-400" />
+                      </span>
+                      <span className="truncate">Security Audit Logs</span>
                     </div>
-                    <span className="text-[10px] bg-indigo-500/10 text-indigo-300 px-1.5 py-0.5 rounded font-mono">{secAuditLogs.length}</span>
+                    <span className="text-[10px] bg-indigo-500/10 text-indigo-300 px-2 py-0.5 rounded-md font-mono font-bold whitespace-nowrap shrink-0">
+                      {secAuditLogs.length}
+                    </span>
                   </button>
                 </div>
 
                 {/* Logout Action Footer */}
                 <div className="pt-2 border-t border-slate-800/80">
                   <button
+                    type="button"
                     onClick={() => {
                       setShowUserDropdown(false);
+                      const savedTheme = localStorage.getItem('hz_theme');
                       localStorage.clear();
                       sessionStorage.clear();
+                      if (savedTheme) localStorage.setItem('hz_theme', savedTheme);
                       localStorage.setItem('hz_logged_out', 'true');
                       setIsLoggedIn(false);
                       showToast('Logged out of control panel');
                     }}
-                    className="w-full flex items-center justify-center gap-2 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 font-bold px-4 py-2.5 rounded-xl text-xs transition-all border border-rose-500/30 cursor-pointer shadow-md hover:shadow-rose-500/20"
+                    className="w-full flex items-center justify-center gap-2 bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 font-bold px-4 py-2.5 rounded-xl text-xs transition-all border border-rose-500/30 cursor-pointer"
                   >
-                    <Unlock className="w-4 h-4 text-rose-400" />
+                    <Unlock className="w-3.5 h-3.5" />
                     <span>Sign Out / Lock Panel</span>
                   </button>
                 </div>
@@ -2565,280 +2818,33 @@ export default function App() {
       {/* Main Body */}
       <div className="flex flex-1 overflow-hidden">
         {/* Navigation Sidebar */}
-        <aside className="w-64 border-r border-slate-800/80 bg-slate-900/40 p-4 flex flex-col justify-between shrink-0">
-          <div className="space-y-1">
-            <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider px-3 mb-2">Main Features</div>
-
-            <button
-              onClick={() => {
-                setActiveTab('dashboard');
-                setActiveManageSite(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'dashboard' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30 shadow-lg shadow-cyan-500/10'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Activity className="w-4 h-4 text-cyan-400" />
-                <span className="font-semibold text-slate-100 whitespace-nowrap">Dashboard</span>
-              </div>
-              <span className="bg-emerald-500/20 text-emerald-400 text-xs px-2 py-0.5 rounded-full font-bold border border-emerald-500/30">Live</span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('websites');
-                setActiveManageSite(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'websites' || activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Globe className="w-4 h-4 text-cyan-400" />
-                <span className="font-semibold text-slate-100">Websites</span>
-              </div>
-              <span className="bg-cyan-500/20 text-cyan-400 text-xs px-2.5 py-0.5 rounded-full font-bold border border-cyan-500/30">{websites.length}</span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('error_analysis');
-                setActiveManageSite(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'error_analysis' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 via-blue-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30 shadow-lg shadow-cyan-500/10'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Bug className="w-4 h-4 text-amber-400" />
-                <span className="font-semibold text-slate-100">Error Analysis</span>
-              </div>
-              <span className="bg-rose-500/20 text-rose-400 text-xs px-2 py-0.5 rounded-full font-bold border border-rose-500/30">
-                {errorDiagnostics.length}
-              </span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('databases');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'databases' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Database className="w-4 h-4 text-indigo-400" />
-                <span>Databases</span>
-              </div>
-              <span className="bg-slate-800 text-slate-300 text-xs px-2 py-0.5 rounded-full font-semibold">{databases.length}</span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('ftp');
-                setActiveManageSite(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'ftp' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Folder className="w-4 h-4 text-amber-400" />
-                <span>FTP & Files</span>
-              </div>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('services');
-                setActiveManageSite(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'services' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Server className="w-4 h-4 text-emerald-400" />
-                <span className="whitespace-nowrap">Services</span>
-              </div>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('email');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'email' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Mail className="w-4 h-4 text-purple-400" />
-                <span className="whitespace-nowrap">Email & Webmail</span>
-              </div>
-              <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">
-                {mailboxes.length}
-              </span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('team');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-                fetchSecurityAndTeamData();
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'team' && !activeManageSite && !activeManageDb
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30 shadow-md shadow-cyan-500/10'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Users className="w-4 h-4 text-cyan-400" />
-                <span className="whitespace-nowrap">Team & RBAC</span>
-              </div>
-              <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20 font-mono">
-                {teamMembers.length}
-              </span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('security');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-                fetchSecurityAndTeamData();
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'security' && !activeManageSite && !activeManageDb
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30 shadow-md shadow-cyan-500/10'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                <span className="whitespace-nowrap">Security & WAF</span>
-              </div>
-              <span className="bg-emerald-500/10 text-emerald-400 text-[10px] px-2 py-0.5 rounded-full font-bold border border-emerald-500/30 font-mono">
-                ACTIVE
-              </span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('supervisor');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'supervisor' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Code className="w-4 h-4 text-cyan-400" />
-                <span className="whitespace-nowrap">App Supervisor</span>
-              </div>
-              <span className="bg-cyan-500/10 text-cyan-400 text-xs px-2 py-0.5 rounded-full font-bold">PM2</span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('migration');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'migration' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Cloud className="w-4 h-4 text-indigo-400" />
-                <span className="whitespace-nowrap">SSH Migration</span>
-              </div>
-              <span className="bg-indigo-500/10 text-indigo-400 text-xs px-2 py-0.5 rounded-full font-bold">1-Click</span>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('dns');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'dns' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Globe className="w-4 h-4 text-amber-400" />
-                <span className="whitespace-nowrap">DNS & Cloudflare</span>
-              </div>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('notifications');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'notifications' && !activeManageSite
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <Bell className="w-4 h-4 text-emerald-400" />
-                <span className="whitespace-nowrap">Alerts & Webhooks</span>
-              </div>
-            </button>
-
-            <button
-              onClick={() => {
-                setActiveTab('profile');
-                setActiveManageSite(null);
-                setActiveManageDb(null);
-              }}
-              className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-medium text-sm transition-all cursor-pointer ${
-                activeTab === 'profile' && !activeManageSite && !activeManageDb
-                  ? 'bg-gradient-to-r from-cyan-500/15 to-indigo-500/15 text-cyan-400 border border-cyan-500/30 shadow-lg shadow-cyan-500/10'
-                  : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                <UserCheck className="w-4 h-4 text-cyan-400" />
-                <span className="whitespace-nowrap">Profile & Settings</span>
-              </div>
-              <span className="bg-cyan-500/20 text-cyan-400 text-[10px] px-2 py-0.5 rounded-full font-bold border border-cyan-500/30 font-mono">
-                OWNER
-              </span>
-            </button>
-          </div>
-        </aside>
+        <SidebarNav
+          activeTab={activeTab}
+          hasActiveManageSite={!!activeManageSite}
+          hasActiveManageDb={!!activeManageDb}
+          counts={{
+            websites: websites.length,
+            errors: errorDiagnostics.length,
+            databases: databases.length,
+            mailboxes: mailboxes.length,
+            teamMembers: teamMembers.length,
+          }}
+          username={loginUser || 'admin'}
+          onSelectTab={(tab) => {
+            setActiveTab(tab as any);
+            setActiveManageSite(null);
+            setActiveManageDb(null);
+            if (tab === 'team' || tab === 'security') {
+              fetchSecurityAndTeamData();
+            }
+          }}
+          onQuickAddWebsite={() => {
+            setActiveTab('websites');
+            setActiveManageSite(null);
+            setActiveManageDb(null);
+            openAddWebsiteModal();
+          }}
+        />
 
         {/* Content Viewport */}
         <main className="flex-1 overflow-y-auto p-8 space-y-6">
@@ -2857,11 +2863,11 @@ export default function App() {
                   <div>
                     <div className="flex items-center gap-3 flex-wrap">
                       <a
-                        href={activeManageSite.preview_url || `/sites/${activeManageSite.domain_name}/`}
+                        href={getSiteUrl(activeManageSite)}
                         target="_blank"
                         rel="noreferrer"
                         className="group/domain flex items-center gap-2 text-2xl font-extrabold text-white hover:text-cyan-400 tracking-tight transition-all cursor-pointer"
-                        title={`Click to open live site http://localhost:8080/sites/${activeManageSite.domain_name}/ in new tab`}
+                        title={`Click to open live site ${getSiteUrl(activeManageSite)} in new tab`}
                       >
                         <span>{activeManageSite.domain_name}</span>
                         <ExternalLink className="w-5 h-5 text-cyan-400 group-hover/domain:translate-x-0.5 group-hover/domain:-translate-y-0.5 transition-transform" />
@@ -2888,12 +2894,12 @@ export default function App() {
                       <span>PHP: <span className="text-cyan-400">{activeManageSite.php_version}</span></span>
                       <span>|</span>
                       <a
-                        href={activeManageSite.preview_url || `/sites/${activeManageSite.domain_name}/`}
+                        href={getSiteUrl(activeManageSite)}
                         target="_blank"
                         rel="noreferrer"
                         className="text-cyan-400 hover:text-cyan-300 underline flex items-center gap-1 cursor-pointer font-sans"
                       >
-                        <ArrowUpRight className="w-3.5 h-3.5" /> http://localhost:8080/sites/{activeManageSite.domain_name}/
+                        <ArrowUpRight className="w-3.5 h-3.5" /> {getSiteUrl(activeManageSite)}
                       </a>
                     </p>
                   </div>
@@ -2949,6 +2955,7 @@ export default function App() {
               <div className="flex border-b border-slate-800 space-x-2 overflow-x-auto pb-1">
                 {[
                   { id: 'overview', label: 'Overview & VHost', icon: Settings },
+                  { id: 'metrics', label: 'Resource Graphs', icon: Activity },
                   { id: 'production_config', label: 'Production Config & Details', icon: Code },
                   { id: 'ssl', label: 'SSL & HTTPS', icon: Lock },
                   { id: 'files', label: 'File Manager', icon: Folder },
@@ -2993,7 +3000,7 @@ export default function App() {
 
                     <div className="flex gap-2">
                       <a
-                        href={activeManageSite.preview_url || `/sites/${activeManageSite.domain_name}/`}
+                        href={getSiteUrl(activeManageSite)}
                         target="_blank"
                         rel="noreferrer"
                         className="bg-slate-800 hover:bg-slate-700 text-cyan-400 font-bold text-xs px-3.5 py-2 rounded-xl border border-slate-700 flex items-center gap-1.5 cursor-pointer"
@@ -3002,7 +3009,7 @@ export default function App() {
                       </a>
                       {activeManageSite.site_type === 'wordpress' && (
                         <a
-                          href={`https://${activeManageSite.domain_name}/wp-admin`}
+                          href={getWpAdminUrl(activeManageSite)}
                           target="_blank"
                           rel="noreferrer"
                           className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs px-3.5 py-2 rounded-xl shadow-lg shadow-cyan-500/20 flex items-center gap-1.5 cursor-pointer"
@@ -3036,10 +3043,10 @@ export default function App() {
                         <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex items-center justify-between">
                           <div>
                             <div className="text-[10px] text-slate-500">Password</div>
-                            <div className="text-amber-400 font-bold">{activeManageSite.admin_pass || 'WpPass#2026!Sec'}</div>
+                            <div className="text-amber-400 font-bold">{activeManageSite.admin_pass || '—'}</div>
                           </div>
                           <button
-                            onClick={() => handleCopyText(activeManageSite.admin_pass || 'WpPass#2026!Sec', 'Admin Password')}
+                            onClick={() => activeManageSite.admin_pass && handleCopyText(activeManageSite.admin_pass, 'Admin Password')}
                             className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
                           >
                             {copiedField === 'Admin Password' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
@@ -3070,10 +3077,10 @@ export default function App() {
                         <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex items-center justify-between">
                           <div>
                             <div className="text-[10px] text-slate-500">DB Password</div>
-                            <div className="text-emerald-400 font-bold">{activeManageSite.db_pass || 'DbPass#2026!Sec'}</div>
+                            <div className="text-emerald-400 font-bold">{activeManageSite.db_pass || '—'}</div>
                           </div>
                           <button
-                            onClick={() => handleCopyText(activeManageSite.db_pass || 'DbPass#2026!Sec', 'DB Password')}
+                            onClick={() => activeManageSite.db_pass && handleCopyText(activeManageSite.db_pass, 'DB Password')}
                             className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
                           >
                             {copiedField === 'DB Password' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
@@ -3183,7 +3190,7 @@ export default function App() {
                               activeConfigTab === 'nginx'
                                 ? activeManageSite.nginx_config || generateNginxConfig(activeManageSite.domain_name, activeManageSite.document_root, activeManageSite.site_type, activeManageSite.php_version, activeManageSite.app_port)
                                 : activeConfigTab === 'env'
-                                ? activeManageSite.env_file_content || generateEnvFileContent(activeManageSite.domain_name, activeManageSite.site_title, activeManageSite.site_type, activeManageSite.db_name, activeManageSite.db_user, activeManageSite.db_pass)
+                                ? activeManageSite.env_file_content || generateEnvFileContent(activeManageSite.domain_name, activeManageSite.site_title, activeManageSite.site_type, activeManageSite.db_name, activeManageSite.db_user, activeManageSite.db_pass, activeManageSite.db_host, activeManageSite.app_key, activeManageSite.app_port, activeManageSite.db_engine, activeManageSite.db_port, activeManageSite.db_mode)
                                 : activeConfigTab === 'systemd'
                                 ? activeManageSite.systemd_content || generateSystemdContent(activeManageSite.domain_name, activeManageSite.document_root, activeManageSite.site_type)
                                 : activeConfigTab === 'fpm'
@@ -3215,7 +3222,7 @@ export default function App() {
                               activeConfigTab === 'nginx'
                                 ? activeManageSite.nginx_config || generateNginxConfig(activeManageSite.domain_name, activeManageSite.document_root, activeManageSite.site_type, activeManageSite.php_version, activeManageSite.app_port)
                                 : activeConfigTab === 'env'
-                                ? activeManageSite.env_file_content || generateEnvFileContent(activeManageSite.domain_name, activeManageSite.site_title, activeManageSite.site_type, activeManageSite.db_name, activeManageSite.db_user, activeManageSite.db_pass)
+                                ? activeManageSite.env_file_content || generateEnvFileContent(activeManageSite.domain_name, activeManageSite.site_title, activeManageSite.site_type, activeManageSite.db_name, activeManageSite.db_user, activeManageSite.db_pass, activeManageSite.db_host, activeManageSite.app_key, activeManageSite.app_port, activeManageSite.db_engine, activeManageSite.db_port, activeManageSite.db_mode)
                                 : activeConfigTab === 'systemd'
                                 ? activeManageSite.systemd_content || generateSystemdContent(activeManageSite.domain_name, activeManageSite.document_root, activeManageSite.site_type)
                                 : activeConfigTab === 'fpm'
@@ -3233,7 +3240,7 @@ export default function App() {
 
                       <pre className="bg-slate-950 p-4 rounded-xl border border-slate-800 text-xs font-mono text-emerald-400 overflow-x-auto max-h-96 leading-relaxed">
                         {activeConfigTab === 'nginx' && (activeManageSite.nginx_config || generateNginxConfig(activeManageSite.domain_name, activeManageSite.document_root, activeManageSite.site_type, activeManageSite.php_version, activeManageSite.app_port))}
-                        {activeConfigTab === 'env' && (activeManageSite.env_file_content || generateEnvFileContent(activeManageSite.domain_name, activeManageSite.site_title, activeManageSite.site_type, activeManageSite.db_name, activeManageSite.db_user, activeManageSite.db_pass))}
+                        {activeConfigTab === 'env' && (activeManageSite.env_file_content || generateEnvFileContent(activeManageSite.domain_name, activeManageSite.site_title, activeManageSite.site_type, activeManageSite.db_name, activeManageSite.db_user, activeManageSite.db_pass, activeManageSite.db_host, activeManageSite.app_key, activeManageSite.app_port, activeManageSite.db_engine, activeManageSite.db_port, activeManageSite.db_mode))}
                         {activeConfigTab === 'systemd' && (activeManageSite.systemd_content || generateSystemdContent(activeManageSite.domain_name, activeManageSite.document_root, activeManageSite.site_type))}
                         {activeConfigTab === 'fpm' && (activeManageSite.fpm_pool_content || generateFPMPoolContent(activeManageSite.domain_name, activeManageSite.php_version))}
                         {activeConfigTab === 'deploy' && (activeManageSite.deploy_script_content || generateDeployScriptContent(activeManageSite.domain_name, activeManageSite.document_root))}
@@ -3243,9 +3250,27 @@ export default function App() {
                 </div>
               )}
 
+              {/* Sub-Tab: INDIVIDUAL WEBSITE RESOURCE GRAPHS (CPU / RAM / TRAFFIC) */}
+              {siteManageSubTab === 'metrics' && (
+                <WebsiteResourceGraphs
+                  domain={activeManageSite.domain_name}
+                  siteType={activeManageSite.site_type}
+                  apiBase={API_BASE}
+                />
+              )}
+
               {/* Sub-Tab 1: OVERVIEW */}
               {siteManageSubTab === 'overview' && (
                 <div className="space-y-6">
+                  {/* Live Compact CPU / RAM Resource Widget */}
+                  <WebsiteResourceGraphs
+                    domain={activeManageSite.domain_name}
+                    siteType={activeManageSite.site_type}
+                    apiBase={API_BASE}
+                    compact
+                    onOpenFull={() => setSiteManageSubTab('metrics')}
+                  />
+
                   {/* VPS Quick Actions Panel */}
                   <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3">
                     <div className="flex items-center justify-between">
@@ -3254,7 +3279,7 @@ export default function App() {
                         <span>CloudPanel Quick Server Actions</span>
                       </h3>
                       <a
-                        href={activeManageSite.preview_url || `/sites/${activeManageSite.domain_name}/`}
+                        href={getSiteUrl(activeManageSite)}
                         target="_blank"
                         rel="noreferrer"
                         className="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 font-mono"
@@ -3611,13 +3636,27 @@ export default function App() {
                               <div className="text-[10px] text-slate-400">Created: {new Date(bk.created_at).toLocaleString()}</div>
                             </div>
                             <div className="flex items-center gap-2">
-                              <a
-                                href={`/api/v1/website/backups?download=${encodeURIComponent(bk.file_name)}`}
-                                download
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    const blob = await downloadBackupFile(bk.file_name);
+                                    const url = window.URL.createObjectURL(blob);
+                                    const a = document.createElement('a');
+                                    a.href = url;
+                                    a.download = bk.file_name;
+                                    document.body.appendChild(a);
+                                    a.click();
+                                    a.remove();
+                                    window.URL.revokeObjectURL(url);
+                                    showToast(`Downloaded ${bk.file_name}`);
+                                  } catch (err: any) {
+                                    showToast(`Download failed: ${err?.message || 'Error'}`);
+                                  }
+                                }}
                                 className="bg-slate-800 hover:bg-slate-700 text-cyan-400 font-bold px-3 py-1.5 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
                               >
                                 <Download className="w-3.5 h-3.5" /> Download Archive
-                              </a>
+                              </button>
                               <button
                                 onClick={async () => {
                                   if (confirm(`Delete backup archive ${bk.file_name}?`)) {
@@ -3658,8 +3697,25 @@ export default function App() {
                       </div>
                     </div>
                     <button
-                      onClick={() => handleSiteAction(activeManageSite.domain_name, 'ssl_renew')}
-                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl cursor-pointer self-start sm:self-auto"
+                      onClick={async () => {
+                        setSslLoading(true);
+                        try {
+                          const res = await fetch(`${API_BASE}/api/v1/website/ssl`, {
+                            method: 'POST',
+                            headers: getHeaders(true),
+                            body: JSON.stringify({ domain: activeManageSite.domain_name, action: 'renew' }),
+                          });
+                          const data = await res.json().catch(() => ({}));
+                          showToast(res.ok ? (data.message || 'SSL certificate renewed!') : `SSL Error: ${data.error || res.statusText}`);
+                          loadSSLInfo(activeManageSite.domain_name);
+                        } catch {
+                          showToast('Error requesting SSL renewal');
+                        } finally {
+                          setSslLoading(false);
+                        }
+                      }}
+                      disabled={sslLoading}
+                      className="bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl cursor-pointer self-start sm:self-auto"
                     >
                       Renew Certificate
                     </button>
@@ -3669,17 +3725,19 @@ export default function App() {
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono text-xs">
                     <div className="bg-slate-950 p-4 rounded-xl border border-slate-800">
                       <div className="text-slate-400">Issuer Authority</div>
-                      <div className="text-white font-bold text-sm mt-1">{sslInfo?.issuer || "Let's Encrypt / Self-Signed"}</div>
+                      <div className="text-white font-bold text-sm mt-1">{sslInfo?.has_cert ? sslInfo.issuer : 'Not Issued'}</div>
                     </div>
                     <div className="bg-slate-950 p-4 rounded-xl border border-slate-800">
                       <div className="text-slate-400">Expiration / Validity</div>
-                      <div className="text-emerald-400 font-bold text-sm mt-1">
-                        {sslInfo?.expires_at ? `${sslInfo.expires_at} (${sslInfo.days_left} days left)` : 'Active (Valid Certificate)'}
+                      <div className={`font-bold text-sm mt-1 ${sslInfo?.has_cert ? 'text-emerald-400' : 'text-amber-400'}`}>
+                        {sslInfo?.has_cert ? `${sslInfo.expires_at} (${sslInfo.days_left} days left)` : 'No Active Certificate'}
                       </div>
                     </div>
                     <div className="bg-slate-950 p-4 rounded-xl border border-slate-800">
                       <div className="text-slate-400">HTTPS Redirect</div>
-                      <div className="text-cyan-400 font-bold text-sm mt-1">Enforced (301 Permanent)</div>
+                      <div className="text-cyan-400 font-bold text-sm mt-1">
+                        {activeManageSite.force_https || sslInfo?.has_cert ? 'Enabled (HTTPS)' : 'HTTP Only'}
+                      </div>
                     </div>
                   </div>
 
@@ -3715,154 +3773,70 @@ export default function App() {
 
               {/* Sub-Tab 3: FILE MANAGER */}
               {siteManageSubTab === 'files' && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/80 border border-slate-800 p-4 rounded-2xl">
-                    <div className="flex items-center gap-2 text-xs font-mono text-slate-300">
-                      <button onClick={handleFmUp} disabled={!fmPath || fmPath === fmRoot} className="px-2 py-1 rounded-md bg-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer">↑ Up</button>
-                      <Folder className="w-4 h-4 text-amber-400" />
-                      <span>{fmPath || activeManageSite.document_root}</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
-                      {!fmIsWP && activeManageSite.site_type === 'wordpress' && (
-                        <button onClick={handleInstallWordPress} className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 px-3 py-1.5 rounded-lg cursor-pointer">Install WordPress Core</button>
-                      )}
-                      <button onClick={handleNewFile} className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg cursor-pointer">+ File</button>
-                      <button onClick={handleNewFolder} className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg cursor-pointer">+ Folder</button>
-                      <label className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg cursor-pointer">
-                        Upload
-                        <input type="file" multiple className="hidden" onChange={handleUploadFiles} />
-                      </label>
-                      <button onClick={fmRefresh} className="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded-lg cursor-pointer">Refresh</button>
-                      <button
-                        onClick={() => handleEditFileView(`${fmRoot || activeManageSite.document_root}/${activeManageSite.site_type === 'wordpress' ? 'wp-config.php' : '.env'}`)}
-                        className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-3.5 py-1.5 rounded-lg cursor-pointer flex items-center gap-1.5"
-                      >
-                        <FileCode className="w-3.5 h-3.5" /> {activeManageSite.site_type === 'wordpress' ? 'wp-config.php' : '.env'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {fmError && (
-                    <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono p-3 rounded-xl">{fmError}</div>
-                  )}
-                  {fmLoading && <div className="text-xs text-slate-400 font-mono">Loading...</div>}
-
-                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
-                    <table className="w-full text-left text-xs font-mono">
-                      <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 uppercase tracking-wider">
-                        <tr>
-                          <th className="p-3.5">Name</th>
-                          <th className="p-3.5">Permissions</th>
-                          <th className="p-3.5">Size</th>
-                          <th className="p-3.5 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/60 text-slate-200">
-                        {siteFiles.length === 0 && !fmLoading && (
-                          <tr><td colSpan={4} className="p-6 text-center text-slate-500">This folder is empty.</td></tr>
-                        )}
-                        {siteFiles.map((file) => (
-                          <tr key={file.path} className="hover:bg-slate-800/40">
-                            <td className="p-3.5 font-medium">
-                              <button onClick={() => handleOpenFileItem(file)} className="flex items-center gap-2 cursor-pointer hover:text-cyan-300">
-                                {file.is_dir ? (
-                                  <Folder className="w-4 h-4 text-amber-400" />
-                                ) : (
-                                  <FileText className="w-4 h-4 text-cyan-400" />
-                                )}
-                                <span>{file.name}</span>
-                              </button>
-                            </td>
-                            <td className="p-3.5 text-slate-400">{file.permissions}</td>
-                            <td className="p-3.5 text-slate-400">{file.is_dir ? '--' : `${file.size} B`}</td>
-                            <td className="p-3.5 text-right space-x-3 whitespace-nowrap">
-                              <button onClick={() => handleOpenFileItem(file)} className="text-cyan-400 hover:underline cursor-pointer font-bold">{file.is_dir ? 'Open' : 'Edit'}</button>
-                              {!file.is_dir && <button onClick={() => handleDownloadSiteFile(file)} className="text-slate-300 hover:underline cursor-pointer">Download</button>}
-                              <button onClick={() => handleRenameFile(file)} className="text-slate-300 hover:underline cursor-pointer">Rename</button>
-                              <button onClick={() => handleChmodFile(file)} className="text-slate-300 hover:underline cursor-pointer">Chmod</button>
-                              <button onClick={() => handleDeleteFile(file)} className="text-rose-400 hover:underline cursor-pointer">Delete</button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* File Code Editor Modal */}
-                  {editingFile && (
-                    <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
-                      <div className="bg-slate-900 border border-slate-800 w-full max-w-2xl rounded-2xl p-6 space-y-4 shadow-2xl">
-                        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                          <h3 className="font-mono text-sm font-bold text-white flex items-center gap-2">
-                            <FileCode className="w-4 h-4 text-cyan-400" />
-                            <span>{editingFile.path}</span>
-                          </h3>
-                          <button onClick={() => setEditingFile(null)} className="text-slate-400 hover:text-white cursor-pointer">✕</button>
-                        </div>
-                        <textarea
-                          rows={12}
-                          value={editingFile.content}
-                          onChange={(e) => setEditingFile({ ...editingFile, content: e.target.value })}
-                          className="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 font-mono text-xs text-emerald-400 focus:outline-none focus:border-cyan-500"
-                        />
-                        <div className="flex justify-end gap-3">
-                          <button onClick={() => setEditingFile(null)} className="bg-slate-800 text-slate-300 font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer">Cancel</button>
-                          <button onClick={handleSaveFileContent} className="bg-cyan-500 text-slate-950 font-bold px-4 py-2 rounded-xl text-xs cursor-pointer">Save File</button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <FileManagerTab
+                  domain={activeManageSite.domain_name}
+                  documentRoot={activeManageSite.document_root}
+                  siteType={activeManageSite.site_type}
+                  apiBase={API_BASE}
+                  showToast={showToast}
+                />
               )}
 
               {/* Sub-Tab 4: SECURITY & WAF */}
               {siteManageSubTab === 'security' && (
                 <div className="bg-slate-900/80 border border-slate-800 p-6 rounded-2xl space-y-6">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h3 className="font-bold text-base text-white flex items-center gap-2">
                         <ShieldCheck className="w-5 h-5 text-cyan-400" />
-                        <span>Web Application Firewall (WAF) & Hardening</span>
+                        <span>Per-Site Web Application Firewall (WAF) & Hardening</span>
                       </h3>
-                      <p className="text-xs text-slate-400">Application layer security filters & automated threat mitigation</p>
+                      <p className="text-xs text-slate-400">Persisted Nginx WAF snippets for {activeManageSite.domain_name}</p>
                     </div>
-                    <span className="bg-emerald-500/10 text-emerald-400 text-xs font-bold px-3 py-1 rounded-full border border-emerald-500/30">
-                      WAF ENGAGED
-                    </span>
+                    <button
+                      disabled={savingSiteSec || !siteSecConfig}
+                      onClick={async () => {
+                        if (!siteSecConfig) return;
+                        setSavingSiteSec(true);
+                        try {
+                          const res = await saveWebsiteSecurity({ ...siteSecConfig, domain_name: activeManageSite.domain_name });
+                          if (res?.config) setSiteSecConfig(res.config);
+                          showToast(res?.message || 'Site WAF rules saved & applied!');
+                        } catch (err: any) {
+                          showToast(`Error: ${err?.message || 'Failed to save site security rules'}`);
+                        } finally {
+                          setSavingSiteSec(false);
+                        }
+                      }}
+                      className="bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 font-bold px-4 py-2 rounded-xl text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      {savingSiteSec ? 'Saving...' : 'Save Site WAF Rules'}
+                    </button>
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
-                    <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-center justify-between">
-                      <div>
-                        <div className="text-white font-bold">SQL Injection (SQLi) Filter</div>
-                        <div className="text-slate-400 text-[11px]">Inspect request params for malicious SQL patterns</div>
-                      </div>
-                      <span className="text-emerald-400 font-bold">ENABLED</span>
-                    </div>
-
-                    <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-center justify-between">
-                      <div>
-                        <div className="text-white font-bold">Cross-Site Scripting (XSS) Shield</div>
-                        <div className="text-slate-400 text-[11px]">Sanitize query strings & POST headers</div>
-                      </div>
-                      <span className="text-emerald-400 font-bold">ENABLED</span>
-                    </div>
-
-                    <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-center justify-between">
-                      <div>
-                        <div className="text-white font-bold">Hotlink Protection</div>
-                        <div className="text-slate-400 text-[11px]">Prevent external domain media embedding</div>
-                      </div>
-                      <span className="text-cyan-400 font-bold">ACTIVE</span>
-                    </div>
-
-                    <div className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-center justify-between">
-                      <div>
-                        <div className="text-white font-bold">Brute-Force Rate Limiter</div>
-                        <div className="text-slate-400 text-[11px]">Cap requests to 60 req/min per IP</div>
-                      </div>
-                      <span className="text-cyan-400 font-bold">ACTIVE</span>
-                    </div>
+                    {[
+                      { key: 'block_sqli', title: 'SQL Injection (SQLi) Filter', desc: 'Block SQL injection patterns in Nginx query strings' },
+                      { key: 'block_xss', title: 'Cross-Site Scripting (XSS) Shield', desc: 'Block script/event injection patterns in Nginx' },
+                      { key: 'hotlink_protection', title: 'Hotlink Protection', desc: 'Prevent external domains from hotlinking images' },
+                      { key: 'force_https', title: 'Force HTTPS / HSTS', desc: 'Redirect HTTP requests to HTTPS' },
+                    ].map((rule) => {
+                      const enabled = Boolean(siteSecConfig?.[rule.key]);
+                      return (
+                        <label key={rule.key} className="bg-slate-950 p-4 rounded-xl border border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+                          <div>
+                            <div className="text-white font-bold">{rule.title}</div>
+                            <div className="text-slate-400 text-[11px]">{rule.desc}</div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={enabled}
+                            onChange={(e) => setSiteSecConfig((prev: any) => ({ ...(prev || { domain_name: activeManageSite.domain_name }), [rule.key]: e.target.checked }))}
+                            className="w-4 h-4 accent-emerald-500 cursor-pointer"
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -3994,10 +3968,13 @@ export default function App() {
 
                 <div className="flex items-center gap-3">
                   <button
-                    onClick={() => showToast('Refreshed server telemetry metrics!')}
+                    onClick={async () => {
+                      await fetchData();
+                      showToast('Refreshed live server telemetry!');
+                    }}
                     className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold px-4 py-2 rounded-xl text-xs border border-slate-700 transition-all cursor-pointer flex items-center gap-2 shadow-sm"
                   >
-                    <RefreshCw className="w-4 h-4 text-cyan-400" />
+                    <RefreshCw className={`w-4 h-4 text-cyan-400 ${loading ? 'animate-spin' : ''}`} />
                     <span>Refresh Telemetry</span>
                   </button>
                   <button
@@ -4013,7 +3990,20 @@ export default function App() {
                 </div>
               </div>
 
-              {/* KPI Metrics Cards Grid */}
+              {/* KPI Metrics Cards Grid (100% Live Host Telemetry) */}
+              {(() => {
+                const hs = (stats as any)?.host_stats || {};
+                const activeCount = websites.filter((w) => w.status === 'active').length;
+                const activePct = websites.length > 0 ? Math.round((activeCount / websites.length) * 100) : 0;
+                const cpuPct = typeof hs.cpu_percent === 'number' ? hs.cpu_percent : 0;
+                const ramUsed = typeof hs.ram_used_gb === 'number' ? hs.ram_used_gb : 0;
+                const ramTotal = typeof hs.ram_total_gb === 'number' ? hs.ram_total_gb : 0;
+                const ramPct = typeof hs.ram_percent === 'number' ? hs.ram_percent : 0;
+                const diskUsed = typeof hs.disk_used_gb === 'number' ? hs.disk_used_gb : 0;
+                const diskTotal = typeof hs.disk_total_gb === 'number' ? hs.disk_total_gb : 0;
+                const diskPct = typeof hs.disk_percent === 'number' ? hs.disk_percent : 0;
+                return (
+                <>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
                 {/* Metric 1: Hosted Websites */}
                 <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3 shadow-xl hover:border-slate-700/80 transition-all">
@@ -4025,7 +4015,9 @@ export default function App() {
                   </div>
                   <div className="flex items-baseline gap-2">
                     <span className="text-3xl font-extrabold text-white">{websites.length}</span>
-                    <span className="text-xs text-emerald-400 font-semibold">100% Active</span>
+                    <span className="text-xs text-emerald-400 font-semibold">
+                      {websites.length > 0 ? `${activeCount} Active (${activePct}%)` : 'No sites yet'}
+                    </span>
                   </div>
                   <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-400">
                     <span>Nginx VHosts Registered</span>
@@ -4047,12 +4039,11 @@ export default function App() {
                     </div>
                   </div>
                   <div className="flex items-baseline gap-2">
-                    <span className="text-3xl font-extrabold text-white">12.4%</span>
-                    <span className="text-xs text-indigo-400 font-mono">Load: 0.18, 0.12</span>
+                    <span className="text-3xl font-extrabold text-white">{cpuPct.toFixed(1)}%</span>
+                    <span className="text-xs text-indigo-400 font-mono">Load: {hs.load_avg || '0.00'}</span>
                   </div>
-                  {/* Progress bar */}
                   <div className="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
-                    <div className="bg-gradient-to-r from-cyan-500 to-indigo-500 h-full rounded-full" style={{ width: '12.4%' }}></div>
+                    <div className="bg-gradient-to-r from-cyan-500 to-indigo-500 h-full rounded-full" style={{ width: `${Math.min(100, cpuPct)}%` }}></div>
                   </div>
                 </div>
 
@@ -4065,37 +4056,41 @@ export default function App() {
                     </div>
                   </div>
                   <div className="flex items-baseline gap-2">
-                    <span className="text-3xl font-extrabold text-white">3.42 GB</span>
-                    <span className="text-xs text-slate-400">/ 16 GB (21.3%)</span>
+                    <span className="text-3xl font-extrabold text-white">{ramUsed.toFixed(2)} GB</span>
+                    <span className="text-xs text-slate-400">/ {ramTotal.toFixed(1)} GB ({ramPct.toFixed(1)}%)</span>
                   </div>
-                  {/* Progress bar */}
                   <div className="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
-                    <div className="bg-emerald-500 h-full rounded-full" style={{ width: '21.3%' }}></div>
+                    <div className="bg-emerald-500 h-full rounded-full" style={{ width: `${Math.min(100, ramPct)}%` }}></div>
                   </div>
                 </div>
 
                 {/* Metric 4: Disk Storage Space */}
                 <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3 shadow-xl hover:border-slate-700/80 transition-all">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Disk Capacity (/var)</span>
+                    <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Disk Capacity (/)</span>
                     <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 font-bold">
                       <HardDrive className="w-4 h-4" />
                     </div>
                   </div>
                   <div className="flex items-baseline gap-2">
-                    <span className="text-3xl font-extrabold text-white">48.2 GB</span>
-                    <span className="text-xs text-slate-400">/ 500 GB (9.6%)</span>
+                    <span className="text-3xl font-extrabold text-white">{diskUsed.toFixed(1)} GB</span>
+                    <span className="text-xs text-slate-400">/ {diskTotal.toFixed(1)} GB ({diskPct.toFixed(1)}%)</span>
                   </div>
-                  {/* Progress bar */}
                   <div className="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
-                    <div className="bg-amber-400 h-full rounded-full" style={{ width: '9.6%' }}></div>
+                    <div className="bg-amber-400 h-full rounded-full" style={{ width: `${Math.min(100, diskPct)}%` }}></div>
                   </div>
                 </div>
-              </div>
+                </div>
+                </>
+                );
+              })()}
 
               {/* Detailed Server Environment & Runtimes Grid */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Hardware & OS System Specs */}
+                {(() => {
+                  const hs = (stats as any)?.host_stats || {};
+                  return (
                 <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl lg:col-span-2">
                   <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                     <h3 className="text-lg font-bold text-white flex items-center gap-2.5">
@@ -4103,48 +4098,50 @@ export default function App() {
                       <span>Host Machine Specifications & Runtime OS</span>
                     </h3>
                     <span className="bg-cyan-500/10 text-cyan-400 text-xs px-2.5 py-0.5 rounded-md font-mono border border-cyan-500/20">
-                      Linux 6.6.137 LTS
+                      {hs.kernel || 'Linux'}
                     </span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
                     <div className="bg-slate-950/80 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
                       <div className="text-slate-500 font-sans font-semibold">Operating System</div>
-                      <div className="text-slate-200 font-bold">Ubuntu 24.04 LTS (Noble Numbat)</div>
-                      <div className="text-[11px] text-slate-400">Architecture: x86_64 / Linux Kernel</div>
+                      <div className="text-slate-200 font-bold">{hs.os_name || 'Linux'}</div>
+                      <div className="text-[11px] text-slate-400">Arch: {hs.os_arch || 'linux/amd64'} ({hs.num_cpu || 1} vCPU)</div>
                     </div>
 
                     <div className="bg-slate-950/80 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
                       <div className="text-slate-500 font-sans font-semibold">HoatzinGenz Core Engine</div>
-                      <div className="text-cyan-400 font-bold">v2.0.0-golang Enterprise</div>
-                      <div className="text-[11px] text-slate-400">Compiled with Go 1.26.0 (linux/amd64)</div>
+                      <div className="text-cyan-400 font-bold">v2.0.0-golang Production</div>
+                      <div className="text-[11px] text-slate-400">Runtime: {hs.go_version || 'Go'} ({hs.os_arch || 'linux/amd64'})</div>
                     </div>
 
                     <div className="bg-slate-950/80 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
                       <div className="text-slate-500 font-sans font-semibold">System Server Uptime</div>
-                      <div className="text-emerald-400 font-bold">14 days, 6 hours, 42 mins</div>
-                      <div className="text-[11px] text-slate-400">Daemon PID: 32350 (Root process)</div>
+                      <div className="text-emerald-400 font-bold">{hs.uptime || 'Measuring...'}</div>
+                      <div className="text-[11px] text-slate-400">Daemon PID: {hs.pid || '—'}</div>
                     </div>
 
                     <div className="bg-slate-950/80 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
-                      <div className="text-slate-500 font-sans font-semibold">Local IPv4 / Listen Port</div>
-                      <div className="text-indigo-400 font-bold">127.0.0.1:8080 (0.0.0.0 Binding)</div>
-                      <div className="text-[11px] text-slate-400">WSL2 Bridge Enabled</div>
+                      <div className="text-slate-500 font-sans font-semibold">Control Panel API Port</div>
+                      <div className="text-indigo-400 font-bold">Port :{hs.listen_port || '8080'}</div>
+                      <div className="text-[11px] text-slate-400">SQLite WAL Persistence Active</div>
                     </div>
 
                     <div className="bg-slate-950/80 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
                       <div className="text-slate-500 font-sans font-semibold">Nginx Web Server Root</div>
                       <div className="text-slate-200 font-bold">/etc/nginx/sites-available</div>
-                      <div className="text-[11px] text-slate-400">VirtualHost Symbolic Links Active</div>
+                      <div className="text-[11px] text-slate-400">VirtualHost Automation Engine</div>
                     </div>
 
                     <div className="bg-slate-950/80 p-3.5 rounded-xl border border-slate-800/80 space-y-1">
                       <div className="text-slate-500 font-sans font-semibold">PHP-FPM Socket Runtime</div>
-                      <div className="text-amber-400 font-bold">/run/php/php8.3-fpm.sock</div>
-                      <div className="text-[11px] text-slate-400">Active Pool: www.conf</div>
+                      <div className="text-amber-400 font-bold">{hs.php_fpm_socket || 'Not detected'}</div>
+                      <div className="text-[11px] text-slate-400">Per-Site Isolated Pool Management</div>
                     </div>
                   </div>
                 </div>
+                  );
+                })()}
 
                 {/* Framework Stack Distribution */}
                 <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl">
@@ -4389,6 +4386,7 @@ export default function App() {
                         <tr className="bg-slate-950/80 border-b border-slate-800 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                           <th className="py-3.5 px-5">Website Domain & Stack</th>
                           <th className="py-3.5 px-4">Document Root & Runtime</th>
+                          <th className="py-3.5 px-4">Resources (CPU / RAM)</th>
                           <th className="py-3.5 px-4">Security & SSL</th>
                           <th className="py-3.5 px-4">Database</th>
                           <th className="py-3.5 px-4">Live Preview</th>
@@ -4485,6 +4483,33 @@ export default function App() {
                                 </div>
                               </td>
 
+                              {/* Live CPU & RAM Mini Graph */}
+                              <td className="py-4 px-4">
+                                {(() => {
+                                  const m = siteMetricsSummary[site.domain_name.toLowerCase()];
+                                  return (
+                                    <button
+                                      onClick={() => openManageSiteConsole(site, 'metrics')}
+                                      title="Click to open live CPU & RAM resource graphs"
+                                      className="text-left bg-slate-950/90 hover:bg-slate-900 border border-slate-800 hover:border-cyan-500/40 rounded-xl px-3 py-2 transition-all cursor-pointer space-y-1.5 min-w-[165px]"
+                                    >
+                                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                                        <span className="text-cyan-400 font-bold">
+                                          CPU {(m?.cpu_percent ?? 0).toFixed(1)}%
+                                        </span>
+                                        <MiniSparkline values={m?.cpu_spark || []} color="#06b6d4" width={48} height={16} />
+                                      </div>
+                                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                                        <span className="text-emerald-400 font-bold">
+                                          RAM {(m?.ram_mb ?? 0).toFixed(0)}M
+                                        </span>
+                                        <MiniSparkline values={m?.ram_spark || []} color="#10b981" width={48} height={16} />
+                                      </div>
+                                    </button>
+                                  );
+                                })()}
+                              </td>
+
                               {/* Security & SSL */}
                               <td className="py-4 px-4">
                                 <div className="space-y-1">
@@ -4516,7 +4541,7 @@ export default function App() {
                               {/* Live Preview Button */}
                               <td className="py-4 px-4">
                                 <a
-                                  href={site.preview_url || `/sites/${site.domain_name}/`}
+                                  href={getSiteUrl(site)}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="inline-flex items-center gap-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 hover:text-emerald-300 font-bold text-xs px-3.5 py-1.5 rounded-xl border border-emerald-500/30 hover:border-emerald-500/50 shadow-sm transition-all group/link"
@@ -4656,11 +4681,25 @@ export default function App() {
                               <span className="text-amber-400 font-bold">{site.db_name}</span>
                             </div>
                           )}
+                          {(() => {
+                            const m = siteMetricsSummary[site.domain_name.toLowerCase()];
+                            return (
+                              <button
+                                onClick={() => openManageSiteConsole(site, 'metrics')}
+                                className="w-full mt-2 pt-2 border-t border-slate-800/80 flex items-center justify-between hover:text-cyan-300 cursor-pointer"
+                                title="Open live CPU & RAM graphs"
+                              >
+                                <span className="text-cyan-400 font-bold">CPU {(m?.cpu_percent ?? 0).toFixed(1)}%</span>
+                                <span className="text-emerald-400 font-bold">RAM {(m?.ram_mb ?? 0).toFixed(1)} MB</span>
+                                <MiniSparkline values={m?.ram_spark || []} color="#10b981" width={44} height={14} />
+                              </button>
+                            );
+                          })()}
                         </div>
 
                         <div className="grid grid-cols-2 gap-2 pt-1">
                           <a
-                            href={site.preview_url || `/sites/${site.domain_name}/`}
+                            href={getSiteUrl(site)}
                             target="_blank"
                             rel="noreferrer"
                             className="bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 font-bold text-xs py-2 rounded-xl cursor-pointer border border-emerald-500/30 flex items-center justify-center gap-1.5 col-span-2 transition-all"
@@ -4761,9 +4800,28 @@ export default function App() {
                     </button>
                   </div>
 
+                  {/* Create Database User Button */}
+                  <button
+                    onClick={() => {
+                      setDbSubTab('users');
+                      setDbCreateUserSignal((n) => n + 1);
+                    }}
+                    className="bg-slate-800 hover:bg-slate-700 text-cyan-300 font-bold px-4 py-2.5 rounded-xl text-xs transition-all border border-cyan-500/30 flex items-center gap-2 cursor-pointer shadow-sm"
+                  >
+                    <UserPlus className="w-4 h-4 text-cyan-400" />
+                    <span>Create DB User</span>
+                  </button>
+
                   {/* Create Database Button */}
                   <button
-                    onClick={() => setShowAddDbModal(true)}
+                    onClick={() => {
+                      setNewDbUserMode('new');
+                      setNewDbUserHost('localhost');
+                      setNewDbPrivileges('ALL PRIVILEGES');
+                      setNewDbExistingUser('');
+                      setShowAddDbModal(true);
+                      refreshDatabasesAndUsers();
+                    }}
                     className="bg-gradient-to-r from-indigo-500 to-blue-600 hover:from-indigo-400 hover:to-blue-500 text-white font-bold px-5 py-2.5 rounded-xl text-sm transition-all shadow-lg shadow-indigo-500/25 flex items-center gap-2 cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
@@ -4771,6 +4829,52 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              {/* Databases / Users & Privileges Sub-Tab Bar */}
+              <div className="flex items-center gap-2 border-b border-slate-800 pb-2">
+                <button
+                  onClick={() => setDbSubTab('databases')}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+                    dbSubTab === 'databases'
+                      ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 shadow-md'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                  }`}
+                >
+                  <Database className="w-4 h-4" />
+                  <span>Databases ({databases.length})</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setDbSubTab('users');
+                    refreshDatabasesAndUsers();
+                  }}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+                    dbSubTab === 'users'
+                      ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/40 shadow-md'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                  }`}
+                >
+                  <Users className="w-4 h-4" />
+                  <span>Database Users &amp; Privileges ({dbUsers.length})</span>
+                </button>
+              </div>
+
+              {dbSubTab === 'users' && (
+                <DatabaseUsersPanel
+                  apiBase={API_BASE}
+                  databases={databases}
+                  users={dbUsers}
+                  loading={dbUsersLoading}
+                  onRefreshAll={refreshDatabasesAndUsers}
+                  showToast={showToast}
+                  openCreateSignal={dbCreateUserSignal}
+                  assignTargetDb={dbAssignTarget}
+                  onClearAssignTarget={() => setDbAssignTarget(null)}
+                />
+              )}
+
+              {dbSubTab === 'databases' && (
+                <>
 
               {/* Filter & Live Search Toolbar */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-slate-900/40 p-4 rounded-2xl border border-slate-800/60">
@@ -4813,9 +4917,9 @@ export default function App() {
               {/* DATABASES LIST VIEW TABLE */}
               <div className="bg-slate-900/80 border border-slate-800/90 rounded-2xl shadow-2xl overflow-hidden backdrop-blur-xl">
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
+                  <table className="w-full min-w-[1200px] text-left border-collapse">
                     <thead>
-                      <tr className="bg-slate-950/80 border-b border-slate-800 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                      <tr className="bg-slate-950/80 border-b border-slate-800 text-[11px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">
                         <th className="py-3.5 px-5">Database Name & Engine</th>
                         <th className="py-3.5 px-4">User & Connection Host</th>
                         <th className="py-3.5 px-4">Storage Size & Status</th>
@@ -4826,12 +4930,22 @@ export default function App() {
                     <tbody className="divide-y divide-slate-800/60 text-xs">
                       {databases
                         .filter(db => db.name.toLowerCase().includes(dbSearch.toLowerCase()) || db.username.toLowerCase().includes(dbSearch.toLowerCase()))
-                        .map((db) => (
+                        .map((db) => {
+                          const eng = (db.engine || 'mysql').toLowerCase();
+                          const isPg = eng === 'postgresql' || eng === 'pgsql';
+                          const isSqlite = eng === 'sqlite';
+                          return (
                           <tr key={db.id} className="hover:bg-slate-800/40 transition-colors group">
                             {/* Database Name & Engine */}
-                            <td className="py-4 px-5">
+                            <td className="py-4 px-5 whitespace-nowrap">
                               <div className="flex items-center gap-3.5">
-                                <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-amber-500/20 to-indigo-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 font-bold shadow-md shrink-0">
+                                <div className={`w-10 h-10 rounded-xl border flex items-center justify-center font-bold shadow-md shrink-0 ${
+                                  isPg
+                                    ? 'bg-gradient-to-tr from-indigo-500/20 to-sky-500/20 border-indigo-500/30 text-indigo-300'
+                                    : isSqlite
+                                    ? 'bg-gradient-to-tr from-emerald-500/20 to-teal-500/20 border-emerald-500/30 text-emerald-300'
+                                    : 'bg-gradient-to-tr from-amber-500/20 to-indigo-500/20 border-amber-500/30 text-amber-400'
+                                }`}>
                                   <Database className="w-5 h-5" />
                                 </div>
                                 <div className="space-y-1">
@@ -4845,36 +4959,78 @@ export default function App() {
                                     </span>
                                   </div>
                                   <div className="flex items-center gap-2">
-                                    <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-400 border border-amber-500/30 font-mono tracking-wide">
+                                    <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-md border font-mono tracking-wide ${
+                                      isPg
+                                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                                        : isSqlite
+                                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                        : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                                    }`}>
                                       {db.engine || 'mysql'}
                                     </span>
-                                    <span className="text-[11px] text-slate-400 font-mono">utf8mb4_unicode_ci</span>
+                                    <span className="text-[11px] text-slate-400 font-mono">
+                                      {isPg ? 'UTF8' : isSqlite ? 'SQLite3' : db.collate || 'utf8mb4_unicode_ci'}
+                                    </span>
                                   </div>
                                 </div>
                               </div>
                             </td>
 
                             {/* User & Connection Host */}
-                            <td className="py-4 px-4">
-                              <div className="space-y-1 font-mono text-[11px]">
-                                <div className="flex items-center gap-1.5 text-slate-200">
-                                  <Key className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                                  <span>User: <strong className="text-white">{db.username}</strong></span>
-                                </div>
-                                <div className="flex items-center gap-1.5 text-slate-400">
-                                  <Server className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                                  <span>{db.host || '127.0.0.1'}:{db.port || 3306}</span>
+                            <td className="py-4 px-4 whitespace-nowrap">
+                              <div className="space-y-1.5 font-mono text-[11px]">
+                                {(db.assigned_users && db.assigned_users.length > 0) ? (
+                                  <div className="flex flex-wrap gap-1 max-w-[280px]">
+                                    {db.assigned_users.map((g) => (
+                                      <span
+                                        key={g.id}
+                                        title={`Host: ${g.host} | Privileges: ${g.privileges}`}
+                                        className="inline-flex items-center gap-1 bg-slate-950 border border-slate-800 px-2 py-0.5 rounded-md text-[10px]"
+                                      >
+                                        <Key className="w-3 h-3 text-cyan-400 shrink-0" />
+                                        <strong className="text-white">{g.username}</strong>
+                                        <span className="text-slate-500">@{g.host}</span>
+                                        <span className="text-emerald-400 font-bold">
+                                          {g.privileges === 'ALL PRIVILEGES' ? 'ALL' : g.privileges === 'SELECT' ? 'RO' : 'CUSTOM'}
+                                        </span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center gap-1.5 text-slate-300">
+                                    <Key className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                                    <span>User: <strong className="text-white">{db.username || 'Unassigned'}</strong></span>
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-2 text-slate-400">
+                                  <span className="flex items-center gap-1">
+                                    <Server className="w-3 h-3 text-slate-500 shrink-0" />
+                                    {db.host || '127.0.0.1'}:{db.port || (isPg ? 5432 : 3306)}
+                                  </span>
+                                  {['mysql', 'mariadb', 'postgresql'].includes(eng) && (
+                                    <button
+                                      onClick={() => {
+                                        setDbAssignTarget(db);
+                                        setDbSubTab('users');
+                                        refreshDatabasesAndUsers();
+                                      }}
+                                      className="text-[10px] font-sans font-bold text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-all"
+                                      title="Assign another user or configure SQL privileges for this database"
+                                    >
+                                      <Link2 className="w-2.5 h-2.5" /> Assign User
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             </td>
 
                             {/* Storage Size & Status */}
-                            <td className="py-4 px-4">
+                            <td className="py-4 px-4 whitespace-nowrap">
                               <div className="space-y-1">
                                 <div className="flex items-center gap-2">
                                   <span className="font-extrabold text-sm text-white font-mono">{db.size_mb || 0} MB</span>
                                   <span className="text-[10px] bg-slate-950 text-cyan-400 px-2 py-0.5 rounded border border-slate-800 font-mono">
-                                    InnoDB
+                                    {isPg ? 'MVCC' : isSqlite ? 'File' : 'InnoDB'}
                                   </span>
                                 </div>
                                 <div className="w-28 bg-slate-950 rounded-full h-1.5 overflow-hidden border border-slate-800">
@@ -4886,39 +5042,41 @@ export default function App() {
                               </div>
                             </td>
 
-                            {/* SQL Management Toolbar */}
-                            <td className="py-4 px-4">
-                              <div className="flex items-center gap-1.5 flex-wrap">
+                            {/* SQL Management Toolbar (Single-row sleek segmented dock) */}
+                            <td className="py-4 px-4 whitespace-nowrap">
+                              <div className="inline-flex items-center flex-nowrap gap-1 bg-slate-950/90 border border-slate-800/90 p-1 rounded-xl shadow-inner">
                                 <button
                                   onClick={() => handleOpenDbManage(db)}
-                                  className="bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 font-bold text-xs px-3 py-1.5 rounded-lg border border-indigo-500/40 flex items-center gap-1.5 cursor-pointer transition-all shadow-md hover:shadow-indigo-500/20"
+                                  className="bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 hover:text-white font-bold text-[11px] px-3 py-1.5 rounded-lg border border-indigo-500/35 flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap"
                                   title="Show Tables, Read Data & Manage Database"
                                 >
-                                  <Eye className="w-3.5 h-3.5 text-cyan-400" />
-                                  <span>Manage DB & Tables</span>
+                                  <Eye className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                                  <span>Tables</span>
                                 </button>
 
                                 <button
                                   onClick={() => {
                                     setSelectedDbQueryModal(db);
-                                    setDbQueryText('SHOW TABLES;');
+                                    setDbQueryText(isPg ? "SELECT tablename FROM pg_tables WHERE schemaname = 'public';" : 'SHOW TABLES;');
                                     setDbQueryResult(null);
                                     setDbQueryError(null);
                                   }}
-                                  className="bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 font-bold text-xs px-2.5 py-1.5 rounded-lg border border-indigo-500/30 flex items-center gap-1 cursor-pointer transition-all shadow-sm"
+                                  className="hover:bg-violet-500/20 text-slate-300 hover:text-violet-200 font-semibold text-[11px] px-2.5 py-1.5 rounded-lg border border-transparent hover:border-violet-500/30 flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap"
                                   title="Run SQL Queries against database"
                                 >
-                                  <Terminal className="w-3.5 h-3.5" />
+                                  <Terminal className="w-3.5 h-3.5 text-violet-400 shrink-0" />
                                   <span>SQL Console</span>
                                 </button>
 
+                                <div className="w-px h-4 bg-slate-800 mx-0.5 shrink-0" />
+
                                 <button
                                   onClick={() => handleDownloadDbBackup(db.name)}
-                                  className="bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 font-bold text-xs px-2.5 py-1.5 rounded-lg border border-emerald-500/30 flex items-center gap-1 cursor-pointer transition-all shadow-sm"
+                                  className="hover:bg-emerald-500/20 text-emerald-300 hover:text-emerald-200 font-semibold text-[11px] px-2.5 py-1.5 rounded-lg border border-transparent hover:border-emerald-500/30 flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap"
                                   title="Download .SQL Dump Backup"
                                 >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>Export SQL</span>
+                                  <Download className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Export</span>
                                 </button>
 
                                 <button
@@ -4926,34 +5084,34 @@ export default function App() {
                                     setSelectedDbRestoreModal(db);
                                     setDbRestoreSql('');
                                   }}
-                                  className="bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 font-bold text-xs px-2.5 py-1.5 rounded-lg border border-amber-500/30 flex items-center gap-1 cursor-pointer transition-all shadow-sm"
+                                  className="hover:bg-amber-500/20 text-amber-300 hover:text-amber-200 font-semibold text-[11px] px-2.5 py-1.5 rounded-lg border border-transparent hover:border-amber-500/30 flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap"
                                   title="Restore / Import SQL script into database"
                                 >
-                                  <Code className="w-3.5 h-3.5" />
+                                  <Code className="w-3.5 h-3.5 shrink-0" />
                                   <span>Import</span>
                                 </button>
                               </div>
                             </td>
 
                             {/* Actions */}
-                            <td className="py-4 px-5 text-right">
-                              <div className="flex items-center justify-end gap-2">
+                            <td className="py-4 px-5 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center flex-nowrap justify-end gap-1.5">
                                 <button
                                   onClick={() => handleOptimizeDb(db.name)}
-                                  className="bg-slate-800 hover:bg-slate-700 text-cyan-400 font-semibold px-3 py-1.5 rounded-xl border border-slate-700 text-xs transition-all cursor-pointer flex items-center gap-1.5"
-                                  title="Optimize & Repair MySQL Tables"
+                                  className="bg-slate-800/90 hover:bg-slate-700 text-cyan-400 font-semibold px-2.5 py-1.5 rounded-xl border border-slate-700/80 text-[11px] transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                                  title="Optimize & Repair Tables"
                                 >
-                                  <RefreshCw className="w-3.5 h-3.5" />
-                                  <span className="hidden xl:inline">Optimize</span>
+                                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Optimize</span>
                                 </button>
 
                                 <button
                                   onClick={() => setSelectedDbConnModal(db)}
-                                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold px-3 py-1.5 rounded-xl border border-slate-700 text-xs transition-all cursor-pointer flex items-center gap-1.5"
+                                  className="bg-slate-800/90 hover:bg-slate-700 text-slate-200 font-semibold px-2.5 py-1.5 rounded-xl border border-slate-700/80 text-[11px] transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
                                   title="View Connection String & Code Snippets"
                                 >
-                                  <Key className="w-3.5 h-3.5 text-cyan-400" />
-                                  <span className="hidden xl:inline">Credentials</span>
+                                  <Key className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                                  <span>Credentials</span>
                                 </button>
 
                                 <button
@@ -4966,7 +5124,8 @@ export default function App() {
                               </div>
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
                     </tbody>
                   </table>
                 </div>
@@ -5144,6 +5303,8 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+              )}
+                </>
               )}
             </div>
           )}
@@ -5940,18 +6101,49 @@ export default function App() {
                             <td className="p-4 text-right">
                               <div className="flex items-center justify-end gap-2">
                                 <button
-                                  onClick={() => showToast(`Updated permissions for ${m.name}`)}
+                                  onClick={async () => {
+                                    const nextRole = prompt(`Enter new role for ${m.username} (admin, operator, developer, viewer):`, m.raw_role || 'developer');
+                                    if (!nextRole) return;
+                                    try {
+                                      const res = await fetch(`${API_BASE}/api/v1/team/members`, {
+                                        method: 'PUT',
+                                        headers: getHeaders(true),
+                                        body: JSON.stringify({ username: m.username, role: nextRole.trim().toLowerCase() }),
+                                      });
+                                      const d = await res.json().catch(() => ({}));
+                                      if (!res.ok) {
+                                        showToast(`Error: ${d.error || res.statusText}`);
+                                        return;
+                                      }
+                                      showToast(d.message || `Updated role for ${m.username}`);
+                                      fetchSecurityAndTeamData();
+                                    } catch (err: any) {
+                                      showToast(`Error updating role: ${err?.message || 'Network error'}`);
+                                    }
+                                  }}
                                   className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-all cursor-pointer text-xs"
-                                  title="Edit Permissions"
+                                  title="Edit Role"
                                 >
-                                  Edit
+                                  Edit Role
                                 </button>
-                                {m.role !== 'Owner' && (
+                                {m.username !== (profileUsername || loginUser) && (
                                   <button
-                                    onClick={() => {
-                                      if (confirm(`Revoke access for ${m.name}?`)) {
-                                        setTeamMembers(prev => prev.filter(item => item.id !== m.id));
-                                        showToast(`Revoked access for ${m.name}`);
+                                    onClick={async () => {
+                                      if (!confirm(`Permanently remove user "${m.username}"?`)) return;
+                                      try {
+                                        const res = await fetch(`${API_BASE}/api/v1/team/members?username=${encodeURIComponent(m.username)}`, {
+                                          method: 'DELETE',
+                                          headers: getHeaders(),
+                                        });
+                                        const d = await res.json().catch(() => ({}));
+                                        if (!res.ok) {
+                                          showToast(`Error: ${d.error || res.statusText}`);
+                                          return;
+                                        }
+                                        showToast(d.message || `Removed ${m.username}`);
+                                        fetchSecurityAndTeamData();
+                                      } catch (err: any) {
+                                        showToast(`Error removing user: ${err?.message || 'Network error'}`);
                                       }
                                     }}
                                     className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 border border-slate-800 hover:border-rose-500/30 transition-all cursor-pointer text-xs"
@@ -6171,11 +6363,11 @@ export default function App() {
                                         </div>
                                         <div className="flex items-center gap-1.5">
                                           <span className="font-bold text-purple-300 tracking-wider text-xs bg-purple-950/40 px-2 py-0.5 rounded-lg border border-purple-500/20 select-all">
-                                            {s.mac_address || '00:15:5D:7F:90:EA'}
+                                            {s.mac_address || 'N/A'}
                                           </span>
                                           <button
                                             onClick={() => {
-                                              navigator.clipboard.writeText(s.mac_address || '00:15:5D:7F:90:EA');
+                                              navigator.clipboard.writeText(s.mac_address || '');
                                               showToast('MAC Address copied to clipboard');
                                             }}
                                             className="text-slate-500 hover:text-slate-300 p-1 rounded hover:bg-slate-800 transition-colors"
@@ -6393,43 +6585,37 @@ export default function App() {
                       </button>
                       <button
                         onClick={async () => {
-                          if (!inviteEmail) return alert('Please enter a valid email address');
+                          if (!inviteEmail) {
+                            showToast('Please enter a valid email address');
+                            return;
+                          }
                           try {
                             const res = await fetch(`${API_BASE}/api/v1/team/invite`, {
                               method: 'POST',
                               headers: getHeaders(true),
                               body: JSON.stringify({ name: inviteName, email: inviteEmail, role: inviteRole }),
                             });
-                            const data = await res.json();
-                            if (res.ok) {
-                              showToast(`Invitation sent to ${inviteEmail}`);
-                              setTeamMembers(prev => [
-                                ...prev,
-                                {
-                                  id: Date.now(),
-                                  name: inviteName || 'New User',
-                                  email: inviteEmail,
-                                  username: inviteEmail.split('@')[0],
-                                  role: inviteRole,
-                                  permissions: ['websites.manage'],
-                                  two_factor_enabled: false,
-                                  status: 'invited',
-                                  last_login: 'Never',
-                                  avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${inviteName}`,
-                                },
-                              ]);
-                              setShowInviteModal(false);
-                              setInviteName('');
-                              setInviteEmail('');
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) {
+                              showToast(`Error: ${data.error || res.statusText}`);
+                              return;
                             }
+                            if (data.temporary_password) {
+                              setNewMemberTempPass({ username: data.username, password: data.temporary_password });
+                            }
+                            showToast(data.message || `Created team account for ${inviteEmail}`);
+                            setShowInviteModal(false);
+                            setInviteName('');
+                            setInviteEmail('');
+                            fetchSecurityAndTeamData();
                           } catch (e: any) {
-                            alert(e.message);
+                            showToast(`Failed to create member: ${e?.message || 'Network error'}`);
                           }
                         }}
                         className="px-5 py-2 bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 text-xs font-bold rounded-xl cursor-pointer shadow-lg shadow-cyan-500/25 flex items-center gap-2"
                       >
                         <UserPlus className="w-4 h-4" />
-                        <span>Send Invitation</span>
+                        <span>Create Team Account</span>
                       </button>
                     </div>
                   </div>
@@ -6478,7 +6664,15 @@ export default function App() {
                     <span>Reload Rules</span>
                   </button>
                   <button
-                    onClick={() => showToast('Security hardening policy saved and enforced successfully!')}
+                    onClick={async () => {
+                      try {
+                        const res = await saveHardeningConfig(secHardening);
+                        if (res?.hardening) setSecHardening(res.hardening);
+                        showToast(res?.message || 'Security hardening policy saved and applied!');
+                      } catch (err: any) {
+                        showToast(`Error saving policy: ${err?.message || 'Failed'}`);
+                      }
+                    }}
                     className="bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 font-bold px-5 py-2.5 rounded-xl text-sm transition-all shadow-lg shadow-emerald-500/25 flex items-center gap-2 cursor-pointer"
                   >
                     <Check className="w-4 h-4" />
@@ -6521,7 +6715,7 @@ export default function App() {
                     <span>Fail2Ban IP Guard</span>
                     <div className="p-2 rounded-xl bg-rose-500/10 text-rose-400 border border-rose-500/20"><Lock className="w-4 h-4" /></div>
                   </div>
-                  <div className="text-xl font-extrabold text-rose-400 font-mono tracking-tight">{secHardening.ip_blacklist?.length || 2} Blocked IPs</div>
+                  <div className="text-xl font-extrabold text-rose-400 font-mono tracking-tight">{secHardening.ip_blacklist?.length || 0} Blocked IPs</div>
                   <div className="text-[11px] text-slate-400 mt-1">5 failed attempts threshold</div>
                 </div>
               </div>
@@ -6747,7 +6941,9 @@ export default function App() {
                     </div>
 
                     <div className="space-y-2">
-                      {(secHardening.ip_whitelist || ['127.0.0.1', '192.168.1.0/24']).map((ip: string, i: number) => (
+                      {(secHardening.ip_whitelist || []).length === 0 ? (
+                        <p className="text-xs text-slate-500 font-mono">No whitelisted IPs configured.</p>
+                      ) : (secHardening.ip_whitelist || []).map((ip: string, i: number) => (
                         <div key={i} className="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs">
                           <span className="text-slate-200">{ip}</span>
                           <span className="text-[10px] text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">ALLOWED</span>
@@ -6764,7 +6960,7 @@ export default function App() {
                         </div>
                         <div>
                           <h4 className="text-sm font-bold text-white">IP Blacklist (Banned Hosts)</h4>
-                          <p className="text-[11px] text-slate-400">Blocked automatically by fail2ban and rate limiter</p>
+                          <p className="text-[11px] text-slate-400">Blocked via Fail2Ban / UFW / IPTables</p>
                         </div>
                       </div>
                       <span className="text-xs font-mono font-bold text-rose-400 bg-rose-500/10 px-2 py-0.5 rounded-full border border-rose-500/30">
@@ -6773,16 +6969,23 @@ export default function App() {
                     </div>
 
                     <div className="space-y-2">
-                      {(secHardening.ip_blacklist || ['198.51.100.44', '203.0.113.99']).map((ip: string, i: number) => (
+                      {(secHardening.ip_blacklist || []).length === 0 ? (
+                        <p className="text-xs text-slate-500 font-mono">No banned IP addresses.</p>
+                      ) : (secHardening.ip_blacklist || []).map((ip: string, i: number) => (
                         <div key={i} className="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs">
                           <span className="text-rose-300">{ip}</span>
                           <button
-                            onClick={() => {
-                              setSecHardening({
-                                ...secHardening,
-                                ip_blacklist: secHardening.ip_blacklist.filter((item: string) => item !== ip)
-                              });
-                              showToast(`Unbanned IP address ${ip}`);
+                            onClick={async () => {
+                              try {
+                                await banIPAddress(ip, 'unban');
+                                setSecHardening((prev: any) => ({
+                                  ...prev,
+                                  ip_blacklist: (prev.ip_blacklist || []).filter((item: string) => item !== ip),
+                                }));
+                                showToast(`Unbanned IP address ${ip} on host firewall`);
+                              } catch (err: any) {
+                                showToast(`Failed to unban ${ip}: ${err?.message || 'Error'}`);
+                              }
                             }}
                             className="text-[10px] text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 px-2 py-0.5 rounded transition-all cursor-pointer"
                           >
@@ -6806,41 +7009,127 @@ export default function App() {
                     <Code className="w-6 h-6 text-cyan-400" />
                     <span>Node.js & Python Application Supervisor</span>
                   </h2>
-                  <p className="text-xs text-slate-400 mt-1">Manage PM2 / Gunicorn apps with automated Nginx reverse proxy routing</p>
+                  <p className="text-xs text-slate-400 mt-1">Manage live Node.js & Gunicorn processes with automated Nginx reverse proxy routing</p>
                 </div>
                 <button
-                  onClick={() => alert("Launching App Supervisor Wizard...")}
+                  onClick={() => setShowDeployAppModal((v) => !v)}
                   className="bg-gradient-to-r from-cyan-500 to-blue-600 text-slate-950 font-bold px-4 py-2 rounded-xl text-xs flex items-center gap-2 shadow-lg shadow-cyan-500/20 cursor-pointer"
                 >
-                  <Plus className="w-4 h-4" /> Deploy Node/Python App
+                  <Plus className="w-4 h-4" /> {showDeployAppModal ? 'Close Form' : 'Deploy Node/Python App'}
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="bg-slate-900/60 border border-slate-800 p-5 rounded-2xl">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-white text-sm">api.my-app.com</span>
-                    <span className="bg-emerald-500/10 text-emerald-400 text-xs px-2.5 py-0.5 rounded-full font-bold">RUNNING (Port 3000)</span>
+              {showDeployAppModal && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setDeployingApp(true);
+                    try {
+                      await deployAppSupervisor({
+                        domain: newAppDomain.trim(),
+                        app_type: newAppType,
+                        port: Number(newAppSupPort),
+                        work_dir: newAppWorkDir.trim(),
+                        entry_file: newAppEntryFile.trim(),
+                      });
+                      showToast(`Deployed ${newAppDomain} on port ${newAppSupPort}`);
+                      setShowDeployAppModal(false);
+                      setNewAppDomain('');
+                      setNewAppWorkDir('');
+                      const res = await fetchAppSupervisor();
+                      setSupervisedApps(res?.apps || []);
+                    } catch (err: any) {
+                      showToast(`Deploy failed: ${err?.message || 'Error'}`);
+                    } finally {
+                      setDeployingApp(false);
+                    }
+                  }}
+                  className="bg-slate-900/80 border border-slate-800 p-6 rounded-2xl grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl"
+                >
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Domain</label>
+                    <input required value={newAppDomain} onChange={(e) => setNewAppDomain(e.target.value)} placeholder="api.yourdomain.com" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono" />
                   </div>
-                  <p className="text-xs text-slate-400 mt-2 font-mono">Type: Node.js (Express) | PID: 14820 | Entry: server.js</p>
-                  <div className="mt-4 flex gap-2">
-                    <button className="bg-slate-800 text-slate-300 text-xs px-3 py-1.5 rounded-lg border border-slate-700">Restart</button>
-                    <button className="bg-rose-500/10 text-rose-400 text-xs px-3 py-1.5 rounded-lg border border-rose-500/20">Stop</button>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Runtime</label>
+                    <select value={newAppType} onChange={(e) => { const t = e.target.value as 'nodejs' | 'python'; setNewAppType(t); setNewAppEntryFile(t === 'nodejs' ? 'server.js' : 'main.py'); }} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white">
+                      <option value="nodejs">Node.js</option>
+                      <option value="python">Python (Gunicorn)</option>
+                    </select>
                   </div>
-                </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Internal Port (1024-65535)</label>
+                    <input type="number" min={1024} max={65535} required value={newAppSupPort} onChange={(e) => setNewAppSupPort(Number(e.target.value))} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono" />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Entry File</label>
+                    <input required value={newAppEntryFile} onChange={(e) => setNewAppEntryFile(e.target.value)} placeholder="server.js" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono" />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-xs text-slate-400 mb-1">Working Directory (optional, defaults to site document root)</label>
+                    <input value={newAppWorkDir} onChange={(e) => setNewAppWorkDir(e.target.value)} placeholder="/var/www/html/api.yourdomain.com" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono" />
+                  </div>
+                  <div className="md:col-span-2 flex justify-end gap-2">
+                    <button type="submit" disabled={deployingApp} className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs px-5 py-2 rounded-xl cursor-pointer disabled:opacity-50">
+                      {deployingApp ? 'Deploying...' : 'Launch Application'}
+                    </button>
+                  </div>
+                </form>
+              )}
 
-                <div className="bg-slate-900/60 border border-slate-800 p-5 rounded-2xl">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-white text-sm">ai-backend.my-app.com</span>
-                    <span className="bg-emerald-500/10 text-emerald-400 text-xs px-2.5 py-0.5 rounded-full font-bold">RUNNING (Port 8000)</span>
-                  </div>
-                  <p className="text-xs text-slate-400 mt-2 font-mono">Type: Python (FastAPI/Gunicorn) | PID: 21904 | Entry: main.py</p>
-                  <div className="mt-4 flex gap-2">
-                    <button className="bg-slate-800 text-slate-300 text-xs px-3 py-1.5 rounded-lg border border-slate-700">Restart</button>
-                    <button className="bg-rose-500/10 text-rose-400 text-xs px-3 py-1.5 rounded-lg border border-rose-500/20">Stop</button>
-                  </div>
+              {supervisedApps.length === 0 ? (
+                <div className="bg-slate-900/60 border border-slate-800 p-8 rounded-2xl text-center text-xs text-slate-400">
+                  No supervised Node.js or Python applications deployed yet. Click <strong>Deploy Node/Python App</strong> above to launch one.
                 </div>
-              </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {supervisedApps.map((app: any) => (
+                    <div key={app.id} className="bg-slate-900/60 border border-slate-800 p-5 rounded-2xl">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-white text-sm">{app.domain}</span>
+                        <span className={`text-xs px-2.5 py-0.5 rounded-full font-bold uppercase ${app.status === 'running' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-slate-800 text-slate-400'}`}>
+                          {app.status} (Port {app.port})
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-2 font-mono">
+                        Type: {app.app_type} | PID: {app.process_id || '—'} | Entry: {app.entry_file}
+                      </p>
+                      <div className="mt-4 flex gap-2">
+                        <button
+                          onClick={async () => {
+                            try {
+                              await appSupervisorAction('restart', app.id);
+                              showToast(`Restarted ${app.domain}`);
+                              const res = await fetchAppSupervisor();
+                              setSupervisedApps(res?.apps || []);
+                            } catch (err: any) {
+                              showToast(`Restart failed: ${err?.message || 'Error'}`);
+                            }
+                          }}
+                          className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-3 py-1.5 rounded-lg border border-slate-700 cursor-pointer"
+                        >
+                          Restart
+                        </button>
+                        <button
+                          onClick={async () => {
+                            try {
+                              await appSupervisorAction('stop', app.id);
+                              showToast(`Stopped ${app.domain}`);
+                              const res = await fetchAppSupervisor();
+                              setSupervisedApps(res?.apps || []);
+                            } catch (err: any) {
+                              showToast(`Stop failed: ${err?.message || 'Error'}`);
+                            }
+                          }}
+                          className="bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-xs px-3 py-1.5 rounded-lg border border-rose-500/20 cursor-pointer"
+                        >
+                          Stop
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -6850,60 +7139,114 @@ export default function App() {
               <div className="bg-slate-900/80 border border-slate-800 p-6 rounded-2xl shadow-xl">
                 <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
                   <Cloud className="w-6 h-6 text-indigo-400" />
-                  <span>1-Click SSH Server Migration Engine</span>
+                  <span>SSH Server Migration Engine</span>
                 </h2>
-                <p className="text-xs text-slate-400 mt-1">Seamlessly transfer websites, MySQL/PostgreSQL databases & SSL certificates from cPanel / CloudPanel over SSH</p>
+                <p className="text-xs text-slate-400 mt-1">Transfer websites (/var/www/html) and MySQL/MariaDB dumps from a remote Linux server using SSH key authentication</p>
               </div>
 
-              <div className="bg-slate-900/60 border border-slate-800 p-6 rounded-2xl space-y-4 max-w-2xl">
-                <h3 className="text-sm font-bold text-slate-200">Remote Server Credentials</h3>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!migHost.trim()) return;
+                  setMigRunning(true);
+                  try {
+                    const res = await startServerMigration({
+                      remote_host: migHost.trim(),
+                      remote_port: Number(migPort) || 22,
+                      remote_user: migUser.trim() || 'root',
+                      transfer_sites: migSites,
+                      transfer_dbs: migDBs,
+                    });
+                    setMigJob(res.job);
+                    showToast(res.message || 'Migration started!');
+                    if (res.job?.id) {
+                      const poll = setInterval(async () => {
+                        try {
+                          const st = await fetchMigrationJob(res.job.id);
+                          if (st?.job) {
+                            setMigJob(st.job);
+                            if (st.job.status === 'completed' || st.job.status === 'failed') {
+                              clearInterval(poll);
+                            }
+                          }
+                        } catch {
+                          clearInterval(poll);
+                        }
+                      }, 2500);
+                    }
+                  } catch (err: any) {
+                    showToast(`Migration error: ${err?.message || 'SSH connection failed'}`);
+                  } finally {
+                    setMigRunning(false);
+                  }
+                }}
+                className="bg-slate-900/60 border border-slate-800 p-6 rounded-2xl space-y-4 max-w-2xl"
+              >
+                <h3 className="text-sm font-bold text-slate-200">Remote Server SSH Target</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-400 mb-1">Remote SSH Host / IP</label>
-                    <input type="text" placeholder="192.168.1.100" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white" />
+                    <input type="text" required value={migHost} onChange={(e) => setMigHost(e.target.value)} placeholder="203.0.113.10" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono" />
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-400 mb-1">SSH Port</label>
-                    <input type="number" defaultValue={22} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white" />
+                    <input type="number" value={migPort} onChange={(e) => setMigPort(Number(e.target.value))} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono" />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">SSH Username</label>
-                  <input type="text" defaultValue="root" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white" />
+                  <label className="block text-xs font-semibold text-slate-400 mb-1">SSH Username (key-based auth configured in /root/.ssh)</label>
+                  <input type="text" required value={migUser} onChange={(e) => setMigUser(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono" />
                 </div>
 
                 <div className="flex items-center gap-4 pt-2">
-                  <label className="flex items-center gap-2 text-xs text-slate-300">
-                    <input type="checkbox" defaultChecked className="rounded border-slate-800 bg-slate-950 text-cyan-500" />
-                    <span>Migrate Website Files (/var/www)</span>
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={migSites} onChange={(e) => setMigSites(e.target.checked)} className="rounded border-slate-800 bg-slate-950 text-cyan-500" />
+                    <span>Migrate Website Files (/var/www/html)</span>
                   </label>
-                  <label className="flex items-center gap-2 text-xs text-slate-300">
-                    <input type="checkbox" defaultChecked className="rounded border-slate-800 bg-slate-950 text-cyan-500" />
-                    <span>Migrate Databases & Users</span>
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={migDBs} onChange={(e) => setMigDBs(e.target.checked)} className="rounded border-slate-800 bg-slate-950 text-cyan-500" />
+                    <span>Export Remote MySQL/MariaDB Dump</span>
                   </label>
                 </div>
 
                 <button
-                  onClick={() => alert("SSH Connection Verified! Starting automated sync stream...")}
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-5 py-2.5 rounded-xl transition-all shadow-lg shadow-indigo-600/20"
+                  type="submit"
+                  disabled={migRunning}
+                  className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-xs px-5 py-2.5 rounded-xl transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
                 >
-                  Start Server Migration 🚀
+                  {migRunning ? 'Verifying SSH & Starting...' : 'Start Server Migration'}
                 </button>
-              </div>
+
+                {migJob && (
+                  <div className="mt-4 bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2 text-xs font-mono">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">Job ID: {migJob.id}</span>
+                      <span className={`px-2 py-0.5 rounded uppercase font-bold ${migJob.status === 'completed' ? 'bg-emerald-500/10 text-emerald-400' : migJob.status === 'failed' ? 'bg-rose-500/10 text-rose-400' : 'bg-cyan-500/10 text-cyan-400'}`}>
+                        {migJob.status}
+                      </span>
+                    </div>
+                    <div className="space-y-1 text-slate-300 max-h-48 overflow-y-auto">
+                      {(migJob.progress_log || []).map((line: string, idx: number) => (
+                        <div key={idx}>{line}</div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </form>
             </div>
           )}
 
           {/* TAB: DNS ZONE & CLOUDFLARE SYNC */}
           {activeTab === 'dns' && !activeManageSite && (
             <div className="space-y-6 animate-fade-in">
-              <div className="bg-slate-900/80 border border-slate-800 p-6 rounded-2xl shadow-xl flex justify-between items-center">
+              <div className="bg-slate-900/80 border border-slate-800 p-6 rounded-2xl shadow-xl flex flex-wrap justify-between items-center gap-4">
                 <div>
                   <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
                     <Globe className="w-6 h-6 text-amber-400" />
                     <span>DNS Zone Manager & Cloudflare API Sync</span>
                   </h2>
-                  <p className="text-xs text-slate-400 mt-1">Manage local Bind9 DNS records & instant Cloudflare API synchronization</p>
+                  <p className="text-xs text-slate-400 mt-1">Manage persisted DNS records and synchronize zones with the Cloudflare API</p>
                 </div>
 
                 <button
@@ -6914,17 +7257,100 @@ export default function App() {
                   className="bg-gradient-to-r from-cyan-600/30 to-blue-600/30 hover:from-cyan-600/50 hover:to-blue-600/50 text-cyan-300 hover:text-white border border-cyan-500/40 px-4 py-2.5 rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-2 cursor-pointer"
                 >
                   <Globe className="w-4 h-4 text-cyan-400" />
-                  <span>Configure Panel Domain (CloudPanel Style) →</span>
+                  <span>Configure Panel Domain →</span>
                 </button>
               </div>
 
               <div className="bg-slate-900/60 border border-slate-800 p-6 rounded-2xl space-y-4">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-                  <h3 className="text-sm font-bold text-slate-200">Active Zone: my-production-domain.com</h3>
-                  <button onClick={() => alert("Synchronized with Cloudflare API!")} className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 text-xs font-bold px-3 py-1.5 rounded-lg">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs text-slate-400 font-bold">Zone Domain:</label>
+                    <input
+                      type="text"
+                      value={dnsZoneDomain}
+                      onChange={(e) => setDnsZoneDomain(e.target.value)}
+                      onBlur={() => fetchDNSRecords(dnsZoneDomain).then((d) => setDnsRecords(d?.records || [])).catch(() => null)}
+                      placeholder="yourdomain.com"
+                      className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white font-mono"
+                    />
+                    <button
+                      onClick={() => fetchDNSRecords(dnsZoneDomain).then((d) => setDnsRecords(d?.records || [])).catch(() => null)}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg cursor-pointer"
+                    >
+                      Load
+                    </button>
+                  </div>
+                  <button
+                    onClick={() => setShowCfModal((v) => !v)}
+                    className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 text-xs font-bold px-3 py-1.5 rounded-lg cursor-pointer"
+                  >
                     Sync Cloudflare API
                   </button>
                 </div>
+
+                {showCfModal && (
+                  <div className="bg-slate-950 border border-amber-500/30 p-4 rounded-xl grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Cloudflare API Token</label>
+                      <input type="password" value={cfApiToken} onChange={(e) => setCfApiToken(e.target.value)} placeholder="Bearer token" className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white font-mono" />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">Cloudflare Zone ID</label>
+                      <input type="text" value={cfZoneId} onChange={(e) => setCfZoneId(e.target.value)} placeholder="Zone ID" className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white font-mono" />
+                    </div>
+                    <button
+                      onClick={async () => {
+                        try {
+                          const res = await syncCloudflareDNS(dnsZoneDomain.trim(), { api_token: cfApiToken.trim(), zone_id: cfZoneId.trim() });
+                          showToast(res.message || 'Synced DNS records with Cloudflare!');
+                          setShowCfModal(false);
+                        } catch (err: any) {
+                          showToast(`Cloudflare sync failed: ${err?.message || 'Error'}`);
+                        }
+                      }}
+                      className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs px-4 py-2 rounded-lg cursor-pointer"
+                    >
+                      Push Records to Cloudflare
+                    </button>
+                  </div>
+                )}
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!dnsZoneDomain.trim() || !newDnsName.trim() || !newDnsValue.trim()) {
+                      showToast('Enter zone domain, record name, and value');
+                      return;
+                    }
+                    try {
+                      await addDNSRecord(dnsZoneDomain.trim(), {
+                        domain: dnsZoneDomain.trim(),
+                        type: newDnsType,
+                        name: newDnsName.trim(),
+                        value: newDnsValue.trim(),
+                        ttl: Number(newDnsTTL) || 3600,
+                        proxied: newDnsProxied,
+                      });
+                      setNewDnsValue('');
+                      showToast('DNS record added!');
+                      const d = await fetchDNSRecords(dnsZoneDomain.trim());
+                      setDnsRecords(d?.records || []);
+                    } catch (err: any) {
+                      showToast(`Error: ${err?.message || 'Failed to add record'}`);
+                    }
+                  }}
+                  className="grid grid-cols-2 md:grid-cols-6 gap-2 items-center"
+                >
+                  <select value={newDnsType} onChange={(e) => setNewDnsType(e.target.value)} className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white font-mono">
+                    {['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'CAA'].map((t) => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                  <input value={newDnsName} onChange={(e) => setNewDnsName(e.target.value)} placeholder="@ or www" className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white font-mono" />
+                  <input value={newDnsValue} onChange={(e) => setNewDnsValue(e.target.value)} placeholder="Target IP or value" className="md:col-span-2 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white font-mono" />
+                  <input type="number" value={newDnsTTL} onChange={(e) => setNewDnsTTL(Number(e.target.value))} className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-white font-mono" />
+                  <button type="submit" className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs px-3 py-2 rounded-lg cursor-pointer">
+                    + Add Record
+                  </button>
+                </form>
 
                 <table className="w-full text-left text-xs text-slate-300">
                   <thead className="bg-slate-950 text-slate-400 font-mono border-b border-slate-800">
@@ -6937,27 +7363,21 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
-                    <tr>
-                      <td className="py-2.5 px-3 font-bold text-cyan-400">A</td>
-                      <td className="py-2.5 px-3">@</td>
-                      <td className="py-2.5 px-3 font-mono">192.168.1.50</td>
-                      <td className="py-2.5 px-3">3600</td>
-                      <td className="py-2.5 px-3 text-emerald-400">✓ Proxied</td>
-                    </tr>
-                    <tr>
-                      <td className="py-2.5 px-3 font-bold text-indigo-400">CNAME</td>
-                      <td className="py-2.5 px-3">www</td>
-                      <td className="py-2.5 px-3 font-mono">my-production-domain.com</td>
-                      <td className="py-2.5 px-3">3600</td>
-                      <td className="py-2.5 px-3 text-emerald-400">✓ Proxied</td>
-                    </tr>
-                    <tr>
-                      <td className="py-2.5 px-3 font-bold text-amber-400">TXT</td>
-                      <td className="py-2.5 px-3">@</td>
-                      <td className="py-2.5 px-3 font-mono">v=spf1 mx ~all</td>
-                      <td className="py-2.5 px-3">3600</td>
-                      <td className="py-2.5 px-3 text-slate-500">DNS Only</td>
-                    </tr>
+                    {dnsRecords.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-slate-500 font-mono">
+                          No DNS records saved for {dnsZoneDomain || 'this zone'} yet.
+                        </td>
+                      </tr>
+                    ) : dnsRecords.map((r: any) => (
+                      <tr key={r.id}>
+                        <td className="py-2.5 px-3 font-bold text-cyan-400">{r.type}</td>
+                        <td className="py-2.5 px-3 font-mono">{r.name}</td>
+                        <td className="py-2.5 px-3 font-mono">{r.value}</td>
+                        <td className="py-2.5 px-3">{r.ttl}</td>
+                        <td className="py-2.5 px-3">{r.proxied ? <span className="text-emerald-400">Proxied</span> : <span className="text-slate-500">DNS Only</span>}</td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -6972,34 +7392,91 @@ export default function App() {
                   <Bell className="w-6 h-6 text-emerald-400" />
                   <span>Instant Notifications & Webhooks Config</span>
                 </h2>
-                <p className="text-xs text-slate-400 mt-1">Receive real-time alerts on Telegram, Slack, or Email for security events & auto-healing actions</p>
+                <p className="text-xs text-slate-400 mt-1">Configure real Telegram and Slack webhooks for security events & auto-healing alerts</p>
               </div>
 
               <div className="bg-slate-900/60 border border-slate-800 p-6 rounded-2xl space-y-5 max-w-2xl">
                 <div className="space-y-3">
-                  <h3 className="text-sm font-bold text-cyan-400 flex items-center gap-2">
-                    <span>Telegram Bot Alert Integration</span>
-                  </h3>
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <h3 className="text-sm font-bold text-cyan-400">Telegram Bot Alert Integration</h3>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(notifConfig.telegram_enabled)}
+                      onChange={(e) => setNotifConfig({ ...notifConfig, telegram_enabled: e.target.checked })}
+                      className="w-4 h-4 accent-cyan-500"
+                    />
+                  </label>
                   <div>
                     <label className="block text-xs text-slate-400 mb-1">Telegram Bot Token</label>
-                    <input type="password" placeholder="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white" />
+                    <input
+                      type="password"
+                      value={notifConfig.telegram_token || ''}
+                      onChange={(e) => setNotifConfig({ ...notifConfig, telegram_token: e.target.value })}
+                      placeholder="Bot token from @BotFather"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono"
+                    />
                   </div>
                   <div>
                     <label className="block text-xs text-slate-400 mb-1">Telegram Chat ID</label>
-                    <input type="text" placeholder="-100123456789" className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white" />
+                    <input
+                      type="text"
+                      value={notifConfig.telegram_chat_id || ''}
+                      onChange={(e) => setNotifConfig({ ...notifConfig, telegram_chat_id: e.target.value })}
+                      placeholder="-100..."
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono"
+                    />
                   </div>
                 </div>
 
                 <div className="space-y-3 pt-3 border-t border-slate-800">
-                  <h3 className="text-sm font-bold text-indigo-400">Slack Webhook URL</h3>
-                  <input type="text" placeholder="https://hooks.slack.com/services/..." className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white" />
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <h3 className="text-sm font-bold text-indigo-400">Slack Webhook URL</h3>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(notifConfig.slack_enabled)}
+                      onChange={(e) => setNotifConfig({ ...notifConfig, slack_enabled: e.target.checked })}
+                      className="w-4 h-4 accent-indigo-500"
+                    />
+                  </label>
+                  <input
+                    type="text"
+                    value={notifConfig.slack_webhook_url || ''}
+                    onChange={(e) => setNotifConfig({ ...notifConfig, slack_webhook_url: e.target.value })}
+                    placeholder="https://hooks.slack.com/services/..."
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-xs text-white font-mono"
+                  />
                 </div>
 
                 <div className="flex gap-3 pt-3">
-                  <button onClick={() => alert("Notification settings saved!")} className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs px-5 py-2.5 rounded-xl transition-all shadow-lg shadow-emerald-600/20">
-                    Save Alert Channels
+                  <button
+                    disabled={savingNotif}
+                    onClick={async () => {
+                      setSavingNotif(true);
+                      try {
+                        const res = await saveNotificationConfig('save', notifConfig);
+                        if (res?.config) setNotifConfig(res.config);
+                        showToast(res?.message || 'Notification settings saved!');
+                      } catch (err: any) {
+                        showToast(`Error saving notifications: ${err?.message || 'Failed'}`);
+                      } finally {
+                        setSavingNotif(false);
+                      }
+                    }}
+                    className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs px-5 py-2.5 rounded-xl transition-all shadow-lg shadow-emerald-600/20 cursor-pointer"
+                  >
+                    {savingNotif ? 'Saving...' : 'Save Alert Channels'}
                   </button>
-                  <button onClick={() => alert("Test alert sent to Telegram & Slack!")} className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs px-4 py-2.5 rounded-xl border border-slate-700">
+                  <button
+                    onClick={async () => {
+                      try {
+                        const res = await saveNotificationConfig('test', notifConfig);
+                        showToast(res?.message || 'Test notification dispatched!');
+                      } catch (err: any) {
+                        showToast(`Test notification failed: ${err?.message || 'Check channel configuration'}`);
+                      }
+                    }}
+                    className="bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs px-4 py-2.5 rounded-xl border border-slate-700 cursor-pointer"
+                  >
                     Send Test Notification
                   </button>
                 </div>
@@ -7024,12 +7501,8 @@ export default function App() {
               {/* Header */}
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-900/60 p-5 rounded-2xl border border-slate-800/80 backdrop-blur-xl shadow-xl">
                 <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-500/20 via-cyan-500/20 to-blue-500/20 border-2 border-cyan-500/40 p-0.5 flex items-center justify-center shadow-lg shadow-cyan-500/10 shrink-0">
-                    <img
-                      src={`https://api.dicebear.com/7.x/avataaars/svg?seed=${encodeURIComponent(profileUsername || 'admin')}`}
-                      alt="Administrator avatar"
-                      className="w-full h-full rounded-xl bg-slate-950 object-cover"
-                    />
+                  <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-500/20 via-cyan-500/20 to-blue-500/20 border-2 border-cyan-500/40 flex items-center justify-center shadow-lg shadow-cyan-500/10 shrink-0 text-xl font-extrabold text-cyan-300">
+                    {(profileUsername || loginUser || 'A').charAt(0).toUpperCase()}
                   </div>
                   <div>
                     <div className="flex items-center gap-3 flex-wrap">
@@ -7086,7 +7559,7 @@ export default function App() {
                   <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
                   <div>
                     <div className="font-bold">Couldn't load your profile</div>
-                    <div className="mt-0.5 text-rose-300/80">{profileError}. If you signed in with the offline fallback, sign out and sign in again with your panel password.</div>
+                    <div className="mt-0.5 text-rose-300/80">{profileError}. Sign out and sign in again if your session expired.</div>
                   </div>
                 </div>
               )}
@@ -7516,7 +7989,7 @@ export default function App() {
                                 </div>
                                 <div className="flex items-center gap-3 text-[11px] font-mono mt-0.5 text-slate-400">
                                   <span>IP: <strong className="text-cyan-300">{s.ip_address}</strong></span>
-                                  <span>MAC: <strong className="text-purple-300">{s.mac_address || '00:15:5D:7F:90:EA'}</strong></span>
+                                  <span>MAC: <strong className="text-purple-300">{s.mac_address || 'N/A'}</strong></span>
                                 </div>
                               </div>
                             </div>
@@ -7542,28 +8015,56 @@ export default function App() {
                         <div className="flex items-center gap-3">
                           <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400"><Key className="w-5 h-5" /></div>
                           <div>
-                            <h4 className="text-sm font-bold text-white">Agent API Key</h4>
-                            <p className="text-xs text-slate-400 mt-0.5">Built-in key accepted by the API for the diagnostic agent & SDK</p>
+                            <h4 className="text-sm font-bold text-white">Host Agent API Key</h4>
+                            <p className="text-xs text-slate-400 mt-0.5">Unique per-server key stored as a SHA-256 hash in SQLite for diagnostic agent telemetry</p>
                           </div>
                         </div>
                         <button
-                          onClick={() => {
-                            navigator.clipboard.writeText('hz_agent_secret_key_2026');
-                            showToast('API key copied to clipboard');
+                          disabled={rotatingApiKey}
+                          onClick={async () => {
+                            if (!confirm('Rotate the host diagnostic agent API key? You will need to update /etc/diagnostic-agent/config.yaml and restart hoatzingenz-agent.')) return;
+                            setRotatingApiKey(true);
+                            try {
+                              const res = await fetch(`${API_BASE}/api/v1/profile/api-key/rotate`, {
+                                method: 'POST',
+                                headers: getHeaders(),
+                              });
+                              const data = await res.json().catch(() => ({}));
+                              if (!res.ok) throw new Error(data.error || 'Rotation failed');
+                              setRotatedAgentKey(data.api_key);
+                              if (data.api_key_prefix) setAgentApiKeyPrefix(data.api_key_prefix);
+                              showToast('Agent API key rotated! Copy and store it securely now.');
+                            } catch (err: any) {
+                              showToast(`Error: ${err?.message || 'Failed to rotate API key'}`);
+                            } finally {
+                              setRotatingApiKey(false);
+                            }
                           }}
-                          className="bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 font-bold px-3.5 py-1.5 rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer"
+                          className="bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border border-cyan-500/30 font-bold px-3.5 py-1.5 rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
                         >
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>Copy</span>
+                          <RefreshCw className={`w-3.5 h-3.5 ${rotatingApiKey ? 'animate-spin' : ''}`} />
+                          <span>{rotatingApiKey ? 'Rotating...' : 'Rotate Key'}</span>
                         </button>
                       </div>
-                      <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800 font-mono text-xs text-cyan-300 flex items-center justify-between">
-                        <span className="tracking-wider">hz_agent_secret_key_2026</span>
-                        <span className="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded uppercase border border-slate-700">Full access</span>
+                      <div className="bg-slate-950 p-3.5 rounded-xl border border-slate-800 font-mono text-xs text-cyan-300 flex items-center justify-between gap-2">
+                        <span className="tracking-wider break-all">
+                          {rotatedAgentKey ? rotatedAgentKey : (agentApiKeyPrefix ? `${agentApiKeyPrefix}••••••••••••••••••••••••` : 'Configured on host (/var/lib/hoatzingenz/agent_api_key.txt)')}
+                        </span>
+                        {rotatedAgentKey && (
+                          <button
+                            onClick={() => {
+                              navigator.clipboard.writeText(rotatedAgentKey);
+                              showToast('New Agent API key copied!');
+                            }}
+                            className="text-[11px] bg-cyan-500/10 text-cyan-300 px-2.5 py-1 rounded border border-cyan-500/30 shrink-0 cursor-pointer"
+                          >
+                            Copy Once
+                          </button>
+                        )}
                       </div>
-                      <div className="text-[11px] text-amber-300/90 flex items-start gap-2">
-                        <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-                        <span>This key is hard-coded in the server and grants full API access without a login. Rotate it before exposing the panel to the internet.</span>
+                      <div className="text-[11px] text-slate-400 flex items-start gap-2">
+                        <ShieldCheck className="w-3.5 h-3.5 mt-0.5 shrink-0 text-emerald-400" />
+                        <span>Keys are generated with CSPRNG on first boot and never hard-coded. After rotating, update <code className="text-slate-200">/etc/diagnostic-agent/config.yaml</code> and run <code className="text-slate-200">systemctl restart hoatzingenz-agent</code>.</span>
                       </div>
                     </div>
                   </div>
@@ -7852,7 +8353,17 @@ export default function App() {
                     <button
                       type="button"
                       key={st.id}
-                      onClick={() => setNewStack(st.id)}
+                      onClick={() => {
+                        setNewStack(st.id);
+                        if (st.id === 'wordpress') {
+                          setSiteDbConfig((prev) => ({
+                            ...prev,
+                            mode: prev.mode === 'none' ? 'new' : prev.mode,
+                            engine: 'mysql',
+                            port: 3306,
+                          }));
+                        }
+                      }}
                       className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1 ${
                         newStack === st.id
                           ? 'bg-cyan-500/15 border-cyan-500 text-white shadow-lg shadow-cyan-500/10'
@@ -7942,7 +8453,7 @@ export default function App() {
                       onClick={() => {
                         const pass = `Wp#${Math.floor(100000 + Math.random() * 900000)}!Sec`;
                         setNewAdminPass(pass);
-                        setNewSiteDbPass(pass);
+                        setSiteDbConfig((prev) => ({ ...prev, password: pass }));
                         showToast('Auto-generated secure passwords!');
                       }}
                       className="text-[11px] font-bold text-amber-400 hover:underline cursor-pointer"
@@ -7990,26 +8501,17 @@ export default function App() {
                         className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-amber-400 font-bold"
                       />
                     </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">MySQL Database Name</label>
-                      <input
-                        type="text"
-                        placeholder="wp_domain_db"
-                        value={newSiteDbName}
-                        onChange={(e) => setNewSiteDbName(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-slate-200"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">MySQL DB Password</label>
-                      <input
-                        type="text"
-                        value={newSiteDbPass}
-                        onChange={(e) => setNewSiteDbPass(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-emerald-400 font-bold"
-                      />
-                    </div>
                   </div>
+
+                  {/* Unified Database & User Selector (Create New / Existing DB + New / Existing User + Privileges) */}
+                  <WebsiteDatabaseSelector
+                    stack="wordpress"
+                    domain={newDomain}
+                    config={siteDbConfig}
+                    onChange={setSiteDbConfig}
+                    databases={databases}
+                    dbUsers={dbUsers}
+                  />
 
                   <div className="pt-2">
                     <button
@@ -8017,10 +8519,16 @@ export default function App() {
                       onClick={() => {
                         const domainClean = newDomain.toLowerCase().trim() || 'wordpress.local';
                         const titleClean = newSiteTitle.trim() || 'My WordPress Site';
-                        const dbNameClean = newSiteDbName.trim() || `wp_${domainClean.replace(/[^a-z0-9]/g, '_')}`;
-                        const dbUserClean = newSiteDbUser.trim() || `${dbNameClean}_usr`;
-                        const dbPassClean = newSiteDbPass.trim() || `Db#${Math.floor(1000 + Math.random() * 9000)}!Pass`;
-                        const wpConfigContent = generateEnvFileContent(domainClean, titleClean, 'wordpress', dbNameClean, dbUserClean, dbPassClean);
+                        const dbNameClean =
+                          siteDbConfig.mode === 'existing'
+                            ? siteDbConfig.existingDbName || `wp_${domainClean.replace(/[^a-z0-9]/g, '_')}`
+                            : siteDbConfig.dbName.trim() || `wp_${domainClean.replace(/[^a-z0-9]/g, '_')}`;
+                        const dbUserClean =
+                          siteDbConfig.userMode === 'existing' && siteDbConfig.existingUserKey
+                            ? siteDbConfig.existingUserKey.split('|')[0]
+                            : siteDbConfig.username.trim() || `${dbNameClean}_usr`;
+                        const dbPassClean = siteDbConfig.password.trim() || `Db#${Math.floor(1000 + Math.random() * 9000)}!Pass`;
+                        const wpConfigContent = generateEnvFileContent(domainClean, titleClean, 'wordpress', dbNameClean, dbUserClean, dbPassClean, siteDbConfig.host);
                         handleDownloadFile(wpConfigContent, 'wp-config.php');
                       }}
                       className="w-full bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-400 font-bold text-xs py-2 rounded-xl cursor-pointer flex items-center justify-center gap-2 shadow-sm"
@@ -8034,13 +8542,17 @@ export default function App() {
 
               {/* Laravel Specific Config */}
               {newStack === 'laravel' && (
-                <div className="space-y-3 bg-slate-950 p-4 rounded-xl border border-slate-800">
-                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <div className="space-y-4 bg-slate-950 p-4 rounded-xl border border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
                     <span className="font-bold text-xs text-cyan-400 flex items-center gap-1.5">
-                      <span>⚡</span> Laravel App & Environment Configuration
+                      <span>⚡</span> Laravel App &amp; Database Configuration
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400 bg-slate-900 px-2 py-0.5 rounded-md border border-slate-800">
+                      Auto-writes .env
                     </span>
                   </div>
 
+                  {/* App Name & APP_KEY */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                     <div>
                       <label className="block text-slate-400 mb-1">App Name</label>
@@ -8049,38 +8561,44 @@ export default function App() {
                         placeholder="Laravel API Gateway"
                         value={newSiteTitle}
                         onChange={(e) => setNewSiteTitle(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-white"
+                        className="w-full bg-slate-900 border border-slate-800 focus:border-cyan-500 rounded-lg px-3 py-1.5 font-mono text-white outline-none"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-400 mb-1">Database Name</label>
-                      <input
-                        type="text"
-                        placeholder="lrv_db_prod"
-                        value={newSiteDbName}
-                        onChange={(e) => setNewSiteDbName(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">Database Password</label>
-                      <input
-                        type="text"
-                        value={newSiteDbPass}
-                        onChange={(e) => setNewSiteDbPass(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-emerald-400 font-bold"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">App Key (APP_KEY)</label>
+                      <label className="block text-slate-400 mb-1 flex items-center justify-between">
+                        <span>App Key (APP_KEY)</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const bytes = new Uint8Array(32);
+                            window.crypto.getRandomValues(bytes);
+                            let bin = '';
+                            bytes.forEach((b) => (bin += String.fromCharCode(b)));
+                            setNewAppKey(`base64:${btoa(bin)}`);
+                          }}
+                          className="text-[10px] text-cyan-400 hover:text-cyan-300 font-bold cursor-pointer"
+                        >
+                          ↻ Generate Key
+                        </button>
+                      </label>
                       <input
                         type="text"
                         value={newAppKey}
                         onChange={(e) => setNewAppKey(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-cyan-400 text-[11px]"
+                        className="w-full bg-slate-900 border border-slate-800 focus:border-cyan-500 rounded-lg px-3 py-1.5 font-mono text-cyan-400 text-[11px] outline-none"
                       />
                     </div>
                   </div>
+
+                  {/* Unified Database & User Selector */}
+                  <WebsiteDatabaseSelector
+                    stack="laravel"
+                    domain={newDomain}
+                    config={siteDbConfig}
+                    onChange={setSiteDbConfig}
+                    databases={databases}
+                    dbUsers={dbUsers}
+                  />
                 </div>
               )}
 
@@ -8167,7 +8685,7 @@ export default function App() {
               </div>
               <div className="flex gap-2">
                 <a
-                  href={newlyCreatedSite.preview_url || `/sites/${newlyCreatedSite.domain_name}/`}
+                  href={getSiteUrl(newlyCreatedSite)}
                   target="_blank"
                   rel="noreferrer"
                   className="bg-slate-800 hover:bg-slate-700 text-cyan-400 font-bold text-xs px-3.5 py-2 rounded-xl border border-slate-700 flex items-center gap-1.5 cursor-pointer"
@@ -8176,7 +8694,7 @@ export default function App() {
                 </a>
                 {newlyCreatedSite.site_type === 'wordpress' && (
                   <a
-                    href={(newlyCreatedSite.preview_url || `/sites/${newlyCreatedSite.domain_name}/`) + "wp-admin/"}
+                    href={getWpAdminUrl(newlyCreatedSite)}
                     target="_blank"
                     rel="noreferrer"
                     className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs px-3.5 py-2 rounded-xl shadow-lg shadow-cyan-500/20 flex items-center gap-1.5 cursor-pointer"
@@ -8212,10 +8730,10 @@ export default function App() {
                   <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800 flex items-center justify-between">
                     <div>
                       <div className="text-[10px] text-slate-500">Password</div>
-                      <div className="text-amber-400 font-bold">{newlyCreatedSite.admin_pass || 'WpPass#2026!Sec'}</div>
+                      <div className="text-amber-400 font-bold">{newlyCreatedSite.admin_pass || '—'}</div>
                     </div>
                     <button
-                      onClick={() => handleCopyText(newlyCreatedSite.admin_pass || 'WpPass#2026!Sec', 'Admin Password')}
+                      onClick={() => newlyCreatedSite.admin_pass && handleCopyText(newlyCreatedSite.admin_pass, 'Admin Password')}
                       className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
                     >
                       {copiedField === 'Admin Password' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
@@ -8247,10 +8765,10 @@ export default function App() {
                   <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800 flex items-center justify-between">
                     <div>
                       <div className="text-[10px] text-slate-500">DB Password</div>
-                      <div className="text-emerald-400 font-bold">{newlyCreatedSite.db_pass || 'DbPass#2026!Sec'}</div>
+                      <div className="text-emerald-400 font-bold">{newlyCreatedSite.db_pass || '—'}</div>
                     </div>
                     <button
-                      onClick={() => handleCopyText(newlyCreatedSite.db_pass || 'DbPass#2026!Sec', 'DB Password')}
+                      onClick={() => newlyCreatedSite.db_pass && handleCopyText(newlyCreatedSite.db_pass, 'DB Password')}
                       className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
                     >
                       {copiedField === 'DB Password' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
@@ -8359,7 +8877,7 @@ export default function App() {
                         activeConfigTab === 'nginx'
                           ? newlyCreatedSite.nginx_config || generateNginxConfig(newlyCreatedSite.domain_name, newlyCreatedSite.document_root, newlyCreatedSite.site_type, newlyCreatedSite.php_version, newlyCreatedSite.app_port)
                           : activeConfigTab === 'env'
-                          ? newlyCreatedSite.env_file_content || generateEnvFileContent(newlyCreatedSite.domain_name, newlyCreatedSite.site_title, newlyCreatedSite.site_type, newlyCreatedSite.db_name, newlyCreatedSite.db_user, newlyCreatedSite.db_pass)
+                          ? newlyCreatedSite.env_file_content || generateEnvFileContent(newlyCreatedSite.domain_name, newlyCreatedSite.site_title, newlyCreatedSite.site_type, newlyCreatedSite.db_name, newlyCreatedSite.db_user, newlyCreatedSite.db_pass, newlyCreatedSite.db_host, newlyCreatedSite.app_key, newlyCreatedSite.app_port, newlyCreatedSite.db_engine, newlyCreatedSite.db_port, newlyCreatedSite.db_mode)
                           : activeConfigTab === 'systemd'
                           ? newlyCreatedSite.systemd_content || generateSystemdContent(newlyCreatedSite.domain_name, newlyCreatedSite.document_root, newlyCreatedSite.site_type)
                           : activeConfigTab === 'fpm'
@@ -8391,7 +8909,7 @@ export default function App() {
                         activeConfigTab === 'nginx'
                           ? newlyCreatedSite.nginx_config || generateNginxConfig(newlyCreatedSite.domain_name, newlyCreatedSite.document_root, newlyCreatedSite.site_type, newlyCreatedSite.php_version, newlyCreatedSite.app_port)
                           : activeConfigTab === 'env'
-                          ? newlyCreatedSite.env_file_content || generateEnvFileContent(newlyCreatedSite.domain_name, newlyCreatedSite.site_title, newlyCreatedSite.site_type, newlyCreatedSite.db_name, newlyCreatedSite.db_user, newlyCreatedSite.db_pass)
+                          ? newlyCreatedSite.env_file_content || generateEnvFileContent(newlyCreatedSite.domain_name, newlyCreatedSite.site_title, newlyCreatedSite.site_type, newlyCreatedSite.db_name, newlyCreatedSite.db_user, newlyCreatedSite.db_pass, newlyCreatedSite.db_host, newlyCreatedSite.app_key, newlyCreatedSite.app_port, newlyCreatedSite.db_engine, newlyCreatedSite.db_port, newlyCreatedSite.db_mode)
                           : activeConfigTab === 'systemd'
                           ? newlyCreatedSite.systemd_content || generateSystemdContent(newlyCreatedSite.domain_name, newlyCreatedSite.document_root, newlyCreatedSite.site_type)
                           : activeConfigTab === 'fpm'
@@ -8409,7 +8927,7 @@ export default function App() {
 
                 <pre className="bg-slate-900 p-4 rounded-xl border border-slate-800 text-xs font-mono text-emerald-400 overflow-x-auto max-h-72 leading-relaxed">
                   {activeConfigTab === 'nginx' && (newlyCreatedSite.nginx_config || generateNginxConfig(newlyCreatedSite.domain_name, newlyCreatedSite.document_root, newlyCreatedSite.site_type, newlyCreatedSite.php_version, newlyCreatedSite.app_port))}
-                  {activeConfigTab === 'env' && (newlyCreatedSite.env_file_content || generateEnvFileContent(newlyCreatedSite.domain_name, newlyCreatedSite.site_title, newlyCreatedSite.site_type, newlyCreatedSite.db_name, newlyCreatedSite.db_user, newlyCreatedSite.db_pass))}
+                  {activeConfigTab === 'env' && (newlyCreatedSite.env_file_content || generateEnvFileContent(newlyCreatedSite.domain_name, newlyCreatedSite.site_title, newlyCreatedSite.site_type, newlyCreatedSite.db_name, newlyCreatedSite.db_user, newlyCreatedSite.db_pass, newlyCreatedSite.db_host, newlyCreatedSite.app_key, newlyCreatedSite.app_port, newlyCreatedSite.db_engine, newlyCreatedSite.db_port, newlyCreatedSite.db_mode))}
                   {activeConfigTab === 'systemd' && (newlyCreatedSite.systemd_content || generateSystemdContent(newlyCreatedSite.domain_name, newlyCreatedSite.document_root, newlyCreatedSite.site_type))}
                   {activeConfigTab === 'fpm' && (newlyCreatedSite.fpm_pool_content || generateFPMPoolContent(newlyCreatedSite.domain_name, newlyCreatedSite.php_version))}
                   {activeConfigTab === 'deploy' && (newlyCreatedSite.deploy_script_content || generateDeployScriptContent(newlyCreatedSite.domain_name, newlyCreatedSite.document_root))}
@@ -8436,7 +8954,7 @@ export default function App() {
       {/* CREATE DB MODAL */}
       {showAddDbModal && (
         <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 w-full max-w-lg rounded-2xl p-6 space-y-5 shadow-2xl">
+          <div className="bg-slate-900 border border-slate-700/80 w-full max-w-xl rounded-2xl p-6 space-y-5 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4">
               <h3 className="font-bold text-lg text-white flex items-center gap-2">
                 <Database className="w-5 h-5 text-indigo-400" />
@@ -8446,36 +8964,181 @@ export default function App() {
             </div>
 
             <form onSubmit={handleCreateDatabase} className="space-y-4 text-sm">
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">Database Name</label>
-                <input
-                  type="text"
-                  placeholder="app_db_prod"
-                  required
-                  value={newDbName}
-                  onChange={(e) => setNewDbName(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-white focus:outline-none focus:border-cyan-500"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">Database Name</label>
+                  <input
+                    type="text"
+                    placeholder="app_db_prod"
+                    required
+                    autoFocus
+                    value={newDbName}
+                    onChange={(e) => setNewDbName(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-xl px-4 py-2.5 text-white font-mono text-xs outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">Database Engine</label>
+                  <select
+                    value={newDbEngine}
+                    onChange={(e) => {
+                      setNewDbEngine(e.target.value as any);
+                      setNewDbExistingUser('');
+                    }}
+                    className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-xl px-3 py-2.5 text-white text-xs outline-none"
+                  >
+                    <option value="mysql">MySQL / MariaDB (Port 3306)</option>
+                    <option value="postgresql">PostgreSQL (Port 5432)</option>
+                    <option value="mongodb">MongoDB (Port 27017)</option>
+                    <option value="redis">Redis Key-Value (Port 6379)</option>
+                    <option value="sqlite">SQLite (File)</option>
+                  </select>
+                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">Database Engine</label>
-                <select
-                  value={newDbEngine}
-                  onChange={(e) => setNewDbEngine(e.target.value as any)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white focus:outline-none"
-                >
-                  <option value="mysql">MySQL / MariaDB</option>
-                  <option value="postgresql">PostgreSQL</option>
-                  <option value="mongodb">MongoDB</option>
-                  <option value="redis">Redis Key-Value</option>
-                  <option value="sqlite">SQLite</option>
-                </select>
-              </div>
+              {/* User Assignment Mode for SQL engines */}
+              {(newDbEngine === 'mysql' || newDbEngine === 'mariadb' || newDbEngine === 'postgresql') && (
+                <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3.5 text-xs">
+                  <div className="font-bold text-slate-300 flex items-center justify-between">
+                    <span className="flex items-center gap-1.5">
+                      <Users className="w-4 h-4 text-cyan-400" />
+                      <span>Database User Assignment</span>
+                    </span>
+                  </div>
 
-              <div className="pt-3 flex gap-3">
-                <button type="button" onClick={() => setShowAddDbModal(false)} className="flex-1 bg-slate-800 text-slate-300 font-semibold py-2.5 rounded-xl cursor-pointer">Cancel</button>
-                <button type="submit" className="flex-1 bg-cyan-500 text-slate-950 font-bold py-2.5 rounded-xl cursor-pointer">Create Instance</button>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: 'new' as const, label: 'Create New User', desc: 'Auto-create & grant' },
+                      { id: 'existing' as const, label: 'Existing User', desc: `${dbUsers.filter((u) => (newDbEngine === 'postgresql' ? u.engine === 'postgresql' : u.engine === 'mysql' || u.engine === 'mariadb')).length} available` },
+                      { id: 'none' as const, label: 'Assign Later', desc: 'DB only' },
+                    ].map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setNewDbUserMode(m.id)}
+                        className={`p-2.5 rounded-xl border text-left cursor-pointer transition-all ${
+                          newDbUserMode === m.id
+                            ? 'bg-cyan-500/15 border-cyan-500/50 text-white'
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="font-bold text-[11px]">{m.label}</div>
+                        <div className="text-[10px] text-slate-500 font-mono">{m.desc}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {newDbUserMode === 'new' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label className="block text-slate-400 mb-1">Username</label>
+                        <input
+                          type="text"
+                          placeholder={newDbName ? `${newDbName.toLowerCase().replace(/[^a-z0-9_]/g, '_')}_user` : 'Auto-generated if empty'}
+                          value={newDbUser}
+                          onChange={(e) => setNewDbUser(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 focus:border-cyan-500 rounded-lg px-3 py-2 font-mono text-white outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="flex items-center justify-between text-slate-400 mb-1">
+                          <span>Password</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const chars = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%';
+                              const arr = new Uint8Array(18);
+                              window.crypto.getRandomValues(arr);
+                              setNewDbPass(Array.from(arr, (b) => chars[b % chars.length]).join(''));
+                            }}
+                            className="text-[10px] text-cyan-400 hover:underline font-bold cursor-pointer"
+                          >
+                            Generate
+                          </button>
+                        </label>
+                        <input
+                          type="text"
+                          value={newDbPass}
+                          onChange={(e) => setNewDbPass(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 focus:border-cyan-500 rounded-lg px-3 py-2 font-mono text-emerald-400 font-bold outline-none"
+                        />
+                      </div>
+                      {newDbEngine !== 'postgresql' && (
+                        <div>
+                          <label className="block text-slate-400 mb-1">Allowed Host</label>
+                          <select
+                            value={newDbUserHost}
+                            onChange={(e) => setNewDbUserHost(e.target.value as 'localhost' | '%')}
+                            className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 font-mono text-white outline-none"
+                          >
+                            <option value="localhost">Local Only (localhost + 127.0.0.1)</option>
+                            <option value="%">Remote Access (% - Any IP)</option>
+                          </select>
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-slate-400 mb-1">Privileges</label>
+                        <select
+                          value={newDbPrivileges}
+                          onChange={(e) => setNewDbPrivileges(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 text-white outline-none"
+                        >
+                          <option value="ALL PRIVILEGES">All Privileges (Full Access)</option>
+                          <option value="APP_STANDARD">App Standard</option>
+                          <option value="READ_WRITE">Read &amp; Write</option>
+                          <option value="READ_ONLY">Read Only (SELECT)</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
+                  {newDbUserMode === 'existing' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div>
+                        <label className="block text-slate-400 mb-1">Select Existing User</label>
+                        <select
+                          value={newDbExistingUser}
+                          onChange={(e) => setNewDbExistingUser(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 font-mono text-white outline-none"
+                        >
+                          <option value="">-- Choose user --</option>
+                          {dbUsers
+                            .filter((u) => (newDbEngine === 'postgresql' ? u.engine === 'postgresql' : u.engine === 'mysql' || u.engine === 'mariadb'))
+                            .map((u) => (
+                              <option key={u.id} value={`${u.username}|${u.host}`}>
+                                {u.username}@{u.host} ({u.engine})
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Privileges</label>
+                        <select
+                          value={newDbPrivileges}
+                          onChange={(e) => setNewDbPrivileges(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white outline-none"
+                        >
+                          <option value="ALL PRIVILEGES">All Privileges (Full Access)</option>
+                          <option value="APP_STANDARD">App Standard</option>
+                          <option value="READ_WRITE">Read &amp; Write</option>
+                          <option value="READ_ONLY">Read Only (SELECT)</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
+                  {newDbUserMode === 'none' && (
+                    <p className="text-slate-400 text-[11px]">
+                      Database will be created without an assigned user. You can assign one or more users anytime from the <strong>Database Users &amp; Privileges</strong> tab.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="pt-2 flex gap-3">
+                <button type="button" onClick={() => setShowAddDbModal(false)} className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold py-2.5 rounded-xl cursor-pointer">Cancel</button>
+                <button type="submit" className="flex-1 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold py-2.5 rounded-xl cursor-pointer">Create Instance</button>
               </div>
             </form>
           </div>

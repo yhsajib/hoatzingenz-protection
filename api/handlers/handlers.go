@@ -2,30 +2,39 @@ package handlers
 
 import (
 	"archive/zip"
-	"bytes" 
-	"net"
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log"
+	"math"
+	"net"
 	"net/http"
-	"net/url"
-	"regexp"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"hoatzingenz-protection/api/models"
 	"hoatzingenz-protection/api/services"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 type APIHandler struct {
 	Store       *services.MemoryStore
 	DBStore     *services.DBStore
 	VHostEngine *services.VHostAutomationEngine
+	ListenPort  string
+	pending2FAMu sync.Mutex
+	pending2FA   map[string]string
 }
 
 func NewAPIHandler(store *services.MemoryStore, dbStore *services.DBStore, vhostEngine *services.VHostAutomationEngine) *APIHandler {
@@ -33,6 +42,8 @@ func NewAPIHandler(store *services.MemoryStore, dbStore *services.DBStore, vhost
 		Store:       store,
 		DBStore:     dbStore,
 		VHostEngine: vhostEngine,
+		ListenPort:  "8080",
+		pending2FA:  make(map[string]string),
 	}
 }
 
@@ -234,10 +245,123 @@ func (h *APIHandler) HandleVerifyAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims, _ := ctxUser.(*services.JWTClaims)
+	twoFA := false
+	if h.DBStore != nil && claims != nil {
+		if u, err := h.DBStore.GetUserByUsername(claims.Username); err == nil && u != nil {
+			twoFA = u.TwoFactorEnabled
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"authenticated": true,
-		"user":          claims,
+		"user": map[string]interface{}{
+			"id":                 claims.UserID,
+			"username":           claims.Username,
+			"role":               claims.Role,
+			"two_factor_enabled": twoFA,
+		},
 	})
+}
+
+func (h *APIHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	authHeader := r.Header.Get("Authorization")
+	if strings.HasPrefix(authHeader, "Bearer ") && h.DBStore != nil {
+		token := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		_ = h.DBStore.RevokeSessionByTokenHash(services.HashToken(token))
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Signed out"})
+}
+
+func collectHostStats() map[string]interface{} {
+	info := map[string]interface{}{
+		"go_version":   runtime.Version(),
+		"os_arch":      runtime.GOOS + "/" + runtime.GOARCH,
+		"pid":          os.Getpid(),
+		"num_cpu":      runtime.NumCPU(),
+		"os_name":      runtime.GOOS,
+		"kernel":       "",
+		"uptime":       "Unknown",
+		"load_avg":     "0.00, 0.00, 0.00",
+		"cpu_percent":  0.0,
+		"ram_used_gb":  0.0,
+		"ram_total_gb": 0.0,
+		"ram_percent":  0.0,
+		"disk_used_gb": 0.0,
+		"disk_total_gb": 0.0,
+		"disk_percent": 0.0,
+		"php_fpm_socket": "Not detected",
+	}
+
+	if data, err := os.ReadFile("/etc/os-release"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "PRETTY_NAME=") {
+				info["os_name"] = strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), `"`)
+				break
+			}
+		}
+	}
+	if data, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		info["kernel"] = "Linux " + strings.TrimSpace(string(data))
+	}
+	if data, err := os.ReadFile("/proc/uptime"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) > 0 {
+			if secs, err := strconv.ParseFloat(fields[0], 64); err == nil {
+				d := int(secs) / 86400
+				hr := (int(secs) % 86400) / 3600
+				mn := (int(secs) % 3600) / 60
+				info["uptime"] = fmt.Sprintf("%d days, %d hours, %d mins", d, hr, mn)
+			}
+		}
+	}
+	if data, err := os.ReadFile("/proc/loadavg"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 3 {
+			info["load_avg"] = fmt.Sprintf("%s, %s, %s", fields[0], fields[1], fields[2])
+		}
+	}
+	if data, err := os.ReadFile("/proc/meminfo"); err == nil {
+		var totalKB, availKB uint64
+		for _, line := range strings.Split(string(data), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 2 {
+				continue
+			}
+			switch f[0] {
+			case "MemTotal:":
+				totalKB, _ = strconv.ParseUint(f[1], 10, 64)
+			case "MemAvailable:":
+				availKB, _ = strconv.ParseUint(f[1], 10, 64)
+			}
+		}
+		if totalKB > 0 {
+			usedKB := totalKB - availKB
+			info["ram_total_gb"] = math.Round(float64(totalKB)/(1024*1024)*100) / 100
+			info["ram_used_gb"] = math.Round(float64(usedKB)/(1024*1024)*100) / 100
+			info["ram_percent"] = math.Round(float64(usedKB)/float64(totalKB)*1000) / 10
+		}
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs("/", &st); err == nil && st.Blocks > 0 {
+		totalBytes := float64(st.Blocks) * float64(st.Bsize)
+		freeBytes := float64(st.Bavail) * float64(st.Bsize)
+		usedBytes := totalBytes - freeBytes
+		info["disk_total_gb"] = math.Round(totalBytes/(1024*1024*1024)*10) / 10
+		info["disk_used_gb"] = math.Round(usedBytes/(1024*1024*1024)*10) / 10
+		info["disk_percent"] = math.Round(usedBytes/totalBytes*1000) / 10
+	}
+	if socks, err := filepath.Glob("/run/php/php*-fpm.sock"); err == nil && len(socks) > 0 {
+		info["php_fpm_socket"] = socks[0]
+	}
+
+	sparklines := services.GetMonitoringService().GetSparklines()
+	if len(sparklines) > 0 {
+		info["cpu_percent"] = sparklines[len(sparklines)-1].CPU
+	}
+	return info
 }
 
 // Dashboard Stats
@@ -262,6 +386,13 @@ func (h *APIHandler) DashboardStats(w http.ResponseWriter, r *http.Request) {
 		mailboxes = h.Store.GetMailboxes()
 	}
 
+	activeWebsites := 0
+	for _, s := range websites {
+		if strings.EqualFold(s.Status, "active") {
+			activeWebsites++
+		}
+	}
+
 	criticalCount := 0
 	for _, e := range events {
 		if strings.ToLower(e.Severity) == "critical" {
@@ -269,13 +400,18 @@ func (h *APIHandler) DashboardStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	host := collectHostStats()
+	host["listen_port"] = h.ListenPort
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"total_websites":        len(websites),
+		"active_websites":       activeWebsites,
 		"total_databases":       len(databases),
 		"total_mailboxes":       len(mailboxes),
 		"total_security_events": len(events),
 		"critical_alerts":       criticalCount,
 		"latest_metric":         metrics,
+		"host_stats":            host,
 	})
 }
 
@@ -319,6 +455,71 @@ func (h *APIHandler) HandleWebsites(w http.ResponseWriter, r *http.Request) {
 		req.SSLProvider = "letsencrypt"
 		req.SSLAutoRenew = true
 
+		// Resolve existing database details if db_mode == "existing"
+		if strings.EqualFold(req.DBMode, "existing") {
+			targetDBName := strings.TrimSpace(req.LinkedDBName)
+			if targetDBName == "" {
+				targetDBName = strings.TrimSpace(req.DBName)
+			}
+			var allDBs []models.ServerDatabase
+			if h.DBStore != nil {
+				allDBs = h.DBStore.GetDatabases()
+			} else if h.Store != nil {
+				allDBs = h.Store.GetDatabases()
+			}
+			for _, existing := range allDBs {
+				if strings.EqualFold(existing.Name, targetDBName) {
+					req.LinkedDBID = existing.ID
+					req.LinkedDBName = existing.Name
+					req.DBName = existing.Name
+					if existing.Engine != "" {
+						req.DBEngine = existing.Engine
+					}
+					if existing.Host != "" {
+						req.DBHost = existing.Host
+					}
+					if existing.Port > 0 {
+						req.DBPort = existing.Port
+					}
+					// Only default username/password from DB owner when user didn't pick a specific user
+					if strings.TrimSpace(req.DBUser) == "" && existing.Username != "" {
+						req.DBUser = existing.Username
+						if req.DBPass == "" && existing.Password != "" {
+							req.DBPass = existing.Password
+						}
+					}
+					break
+				}
+			}
+		}
+
+		// Resolve existing DB user credentials if db_user_mode == "existing" (works for both new & existing DBs)
+		if strings.EqualFold(req.DBUserMode, "existing") && strings.TrimSpace(req.DBUser) != "" && h.DBStore != nil {
+			normEng := services.NormalizeDBEngine(req.DBEngine)
+			uHost := strings.TrimSpace(req.DBUserHost)
+			if uHost == "" {
+				uHost = "localhost"
+			}
+			if normEng == "postgresql" {
+				uHost = "localhost"
+			}
+			if existingUser, err := h.DBStore.GetDatabaseUserByKey(strings.TrimSpace(req.DBUser), normEng, uHost); err == nil {
+				req.DBUser = existingUser.Username
+				req.DBUserHost = existingUser.Host
+				if strings.TrimSpace(req.DBPass) == "" && existingUser.Password != "" {
+					req.DBPass = existingUser.Password
+				}
+			} else if normEng == "mariadb" {
+				if existingUser, err := h.DBStore.GetDatabaseUserByKey(strings.TrimSpace(req.DBUser), "mysql", uHost); err == nil {
+					req.DBUser = existingUser.Username
+					req.DBUserHost = existingUser.Host
+					if strings.TrimSpace(req.DBPass) == "" && existingUser.Password != "" {
+						req.DBPass = existingUser.Password
+					}
+				}
+			}
+		}
+
 		var provisionSteps []string
 		if h.VHostEngine != nil {
 			steps, err := h.VHostEngine.Provision(&req)
@@ -328,25 +529,83 @@ func (h *APIHandler) HandleWebsites(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// If a MySQL database was generated during provisioning, save it in the DB Store as well
-		if req.DBName != "" {
-			dbItem := models.ServerDatabase{
-				TeamID:        1,
-				Name:          req.DBName,
-				Engine:        "mysql",
-				Host:          req.DBHost,
-				Port:          3306,
-				Charset:       "utf8mb4",
-				Collate:       "utf8mb4_unicode_ci",
-				Username:      req.DBUser,
-				Password:      req.DBPass,
-				ConnectionURI: fmt.Sprintf("mysql://%s:%s@%s:3306/%s", req.DBUser, req.DBPass, req.DBHost, req.DBName),
-				Status:        "active",
+		// Sync newly created DB, DB user, and DB grant into the centralized Databases & Users stores
+		dbMode := strings.ToLower(strings.TrimSpace(req.DBMode))
+		dbEngine := services.NormalizeDBEngine(req.DBEngine)
+		rawDBEngine := strings.ToLower(strings.TrimSpace(req.DBEngine))
+		if req.DBName != "" && dbMode != "none" && rawDBEngine != "none" {
+			port := 3306
+			connURI := fmt.Sprintf("mysql://%s:%s@%s:3306/%s", req.DBUser, req.DBPass, req.DBHost, req.DBName)
+			switch dbEngine {
+			case "postgresql":
+				port = 5432
+				if req.DBPort > 0 {
+					port = req.DBPort
+				}
+				connURI = fmt.Sprintf("postgresql://%s:%s@%s:%d/%s", req.DBUser, req.DBPass, req.DBHost, port, req.DBName)
+			case "mariadb":
+				if req.DBPort > 0 {
+					port = req.DBPort
+				}
+				connURI = fmt.Sprintf("mysql://%s:%s@%s:%d/%s", req.DBUser, req.DBPass, req.DBHost, port, req.DBName)
+			case "sqlite":
+				port = 0
+				connURI = fmt.Sprintf("file://%s", req.DBName)
+			default:
+				if req.DBPort > 0 {
+					port = req.DBPort
+				}
+				connURI = fmt.Sprintf("mysql://%s:%s@%s:%d/%s", req.DBUser, req.DBPass, req.DBHost, port, req.DBName)
 			}
-			if h.DBStore != nil {
-				_ = h.DBStore.AddDatabase(dbItem)
-			} else if h.Store != nil {
-				_ = h.Store.AddDatabase(dbItem)
+
+			if dbMode != "existing" {
+				dbItem := models.ServerDatabase{
+					TeamID:        1,
+					Name:          req.DBName,
+					Engine:        dbEngine,
+					Host:          req.DBHost,
+					Port:          port,
+					Charset:       "utf8mb4",
+					Collate:       "utf8mb4_unicode_ci",
+					Username:      req.DBUser,
+					Password:      req.DBPass,
+					ConnectionURI: connURI,
+					Status:        "active",
+				}
+				if h.DBStore != nil {
+					_ = h.DBStore.AddDatabase(dbItem)
+				} else if h.Store != nil {
+					_ = h.Store.AddDatabase(dbItem)
+				}
+			}
+
+			// Mirror user & grant into database_users and database_grants for SQL engines
+			if h.DBStore != nil && req.DBUser != "" && (dbEngine == "mysql" || dbEngine == "mariadb" || dbEngine == "postgresql") {
+				uHost := strings.TrimSpace(req.DBUserHost)
+				if uHost == "" || dbEngine == "postgresql" {
+					uHost = "localhost"
+				}
+				_, privCanon, err := services.NormalizePrivileges(req.DBPrivileges)
+				if err != nil {
+					privCanon = "ALL PRIVILEGES"
+				}
+				if !strings.EqualFold(req.DBUserMode, "existing") {
+					h.DBStore.UpsertDatabaseUser(models.DatabaseUser{
+						TeamID:   1,
+						Username: req.DBUser,
+						Password: req.DBPass,
+						Engine:   dbEngine,
+						Host:     uHost,
+						Status:   "active",
+					})
+				}
+				h.DBStore.UpsertDatabaseGrant(models.DatabaseGrant{
+					DatabaseName: req.DBName,
+					Username:     req.DBUser,
+					Engine:       dbEngine,
+					Host:         uHost,
+					Privileges:   privCanon,
+				})
 			}
 		}
 
@@ -469,41 +728,41 @@ func (h *APIHandler) HandleWebsites(w http.ResponseWriter, r *http.Request) {
 
 // HandleDownloadWPConfig generates and downloads the wp-config.php file
 func (h *APIHandler) HandleDownloadWPConfig(w http.ResponseWriter, r *http.Request) {
-	domain := r.URL.Query().Get("domain")
-	if domain == "" {
-		domain = "wordpress.site"
-	}
-	dbName := r.URL.Query().Get("db_name")
-	if dbName == "" {
-		dbName = "wp_" + strings.ReplaceAll(domain, ".", "_")
-	}
-	dbUser := r.URL.Query().Get("db_user")
-	if dbUser == "" {
-		dbUser = "wp_user"
-	}
-	dbPass := r.URL.Query().Get("db_pass")
-	if dbPass == "" {
-		dbPass = "WpDbSecret2026!"
-	}
-	dbHost := r.URL.Query().Get("db_host")
-	if dbHost == "" {
-		dbHost = "127.0.0.1"
+	domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
+	if !services.ValidDomain(domain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain parameter is required"})
+		return
 	}
 
-	siteObj := models.Website{
-		DomainName: domain,
-		DBName:     dbName,
-		DBUser:     dbUser,
-		DBPass:     dbPass,
-		DBHost:     dbHost,
-		SiteType:   "wordpress",
+	var siteObj models.Website
+	if h.DBStore != nil {
+		if s, err := h.DBStore.GetWebsiteByDomain(domain); err == nil && s != nil {
+			siteObj = *s
+		}
+	}
+	siteObj.DomainName = domain
+	siteObj.SiteType = "wordpress"
+	if v := r.URL.Query().Get("db_name"); v != "" {
+		siteObj.DBName = v
+	}
+	if v := r.URL.Query().Get("db_user"); v != "" {
+		siteObj.DBUser = v
+	}
+	if v := r.URL.Query().Get("db_pass"); v != "" {
+		siteObj.DBPass = v
+	}
+	if v := r.URL.Query().Get("db_host"); v != "" {
+		siteObj.DBHost = v
+	}
+	if siteObj.DBHost == "" {
+		siteObj.DBHost = "127.0.0.1"
 	}
 
 	content := ""
 	if h.VHostEngine != nil {
 		content = h.VHostEngine.GenerateEnvConfig(siteObj)
 	} else {
-		content = fmt.Sprintf("<?php\ndefine('DB_NAME', '%s');\ndefine('DB_USER', '%s');\ndefine('DB_PASSWORD', '%s');\ndefine('DB_HOST', '%s');\n$table_prefix = 'wp_';\nrequire_once ABSPATH . 'wp-settings.php';\n", dbName, dbUser, dbPass, dbHost)
+		content = fmt.Sprintf("<?php\ndefine('DB_NAME', '%s');\ndefine('DB_USER', '%s');\ndefine('DB_PASSWORD', '%s');\ndefine('DB_HOST', '%s');\n$table_prefix = 'wp_';\nrequire_once ABSPATH . 'wp-settings.php';\n", siteObj.DBName, siteObj.DBUser, siteObj.DBPass, siteObj.DBHost)
 	}
 
 	w.Header().Set("Content-Disposition", "attachment; filename=\"wp-config.php\"")
@@ -616,7 +875,18 @@ func (h *APIHandler) HandleDatabases(w http.ResponseWriter, r *http.Request) {
 			list = h.Store.GetDatabases()
 		}
 
-		// Update real MySQL database sizes
+		// Update real MySQL/PostgreSQL database sizes and attach assigned users
+		var allGrants []models.DatabaseGrant
+		if h.DBStore != nil {
+			h.DBStore.SyncDatabaseOwners()
+			allGrants = h.DBStore.GetDatabaseGrants("", "")
+		}
+		grantByDB := make(map[string][]models.DatabaseGrant)
+		for _, g := range allGrants {
+			k := strings.ToLower(g.DatabaseName)
+			grantByDB[k] = append(grantByDB[k], g)
+		}
+
 		if h.VHostEngine != nil && h.VHostEngine.Live() {
 			for i := range list {
 				if list[i].Engine == "postgresql" {
@@ -636,6 +906,9 @@ func (h *APIHandler) HandleDatabases(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		for i := range list {
+			list[i].AssignedUsers = grantByDB[strings.ToLower(list[i].Name)]
+		}
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{"data": list})
 
@@ -653,44 +926,138 @@ func (h *APIHandler) HandleDatabases(w http.ResponseWriter, r *http.Request) {
 		}
 
 		req.Name = nameClean
-		if req.Username == "" {
-			req.Username = nameClean + "_u"
-			if len(req.Username) > 32 {
-				req.Username = req.Username[:32]
-			}
-		}
-		if req.Password == "" {
-			req.Password = services.RandomString(24)
-		}
-		if req.Engine == "" {
-			req.Engine = "mysql"
-		}
+		req.Engine = services.NormalizeDBEngine(req.Engine)
 		if req.Host == "" {
 			req.Host = "127.0.0.1"
 		}
+		userMode := strings.ToLower(strings.TrimSpace(req.UserMode))
+		if userMode == "" {
+			userMode = "new"
+		}
+		userHost := strings.TrimSpace(req.UserHost)
+		if userHost == "" {
+			userHost = "localhost"
+		}
+		if req.Engine == "postgresql" {
+			userHost = "localhost"
+		}
+		privSlice, privCanon, privErr := services.NormalizePrivileges(req.Privileges)
+		if privErr != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": privErr.Error()})
+			return
+		}
+
+		if userMode == "none" {
+			req.Username = ""
+			req.Password = ""
+		} else if userMode == "existing" {
+			if !services.ValidIdent(strings.TrimSpace(req.Username)) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Select an existing database username"})
+				return
+			}
+			req.Username = strings.TrimSpace(req.Username)
+			if h.DBStore != nil {
+				if existingUser, err := h.DBStore.GetDatabaseUserByKey(req.Username, req.Engine, userHost); err == nil {
+					if req.Password == "" {
+						req.Password = existingUser.Password
+					}
+				}
+			}
+		} else {
+			if req.Username == "" {
+				req.Username = nameClean + "_u"
+				if len(req.Username) > 32 {
+					req.Username = req.Username[:32]
+				}
+			}
+			if !services.ValidIdent(req.Username) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid database username"})
+				return
+			}
+			if req.Password == "" {
+				req.Password = services.RandomString(24)
+			}
+		}
+
 		req.TeamID = 1
 		req.Status = "active"
 
-		// Create real database and user on host
-		if req.Engine == "postgresql" && h.VHostEngine != nil && h.VHostEngine.Live() {
+		// Create real database (and optionally create/assign user) on host
+		if req.Engine == "postgresql" {
 			req.Port = 5432
-			req.ConnectionURI = fmt.Sprintf("postgres://%s:%s@%s:5432/%s", req.Username, req.Password, req.Host, req.Name)
-			if err := h.VHostEngine.PostgresCreate(req.Name, req.Username, req.Password); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to create database on PostgreSQL: " + err.Error()})
-				return
+			if req.Username != "" {
+				req.ConnectionURI = fmt.Sprintf("postgresql://%s:%s@%s:5432/%s", req.Username, req.Password, req.Host, req.Name)
+			} else {
+				req.ConnectionURI = fmt.Sprintf("postgresql://%s:5432/%s", req.Host, req.Name)
 			}
-		} else if (req.Engine == "mysql" || req.Engine == "mariadb") && h.VHostEngine != nil && h.VHostEngine.Live() {
+			if h.VHostEngine != nil && h.VHostEngine.Live() {
+				if err := h.VHostEngine.PostgresCreateDatabaseOnly(req.Name); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to create database on PostgreSQL: " + err.Error()})
+					return
+				}
+				if userMode == "new" && req.Username != "" {
+					if err := h.VHostEngine.PostgresCreateUser(req.Username, req.Password); err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to create PostgreSQL user: " + err.Error()})
+						return
+					}
+				}
+				if userMode != "none" && req.Username != "" {
+					if err := h.VHostEngine.PostgresGrant(req.Name, req.Username, privSlice); err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to grant PostgreSQL privileges: " + err.Error()})
+						return
+					}
+				}
+			}
+		} else if req.Engine == "mysql" || req.Engine == "mariadb" {
 			req.Port = 3306
-			req.ConnectionURI = fmt.Sprintf("mysql://%s:%s@%s:3306/%s", req.Username, req.Password, req.Host, req.Name)
-			if err := h.VHostEngine.MySQLCreate(req.Name, req.Username, req.Password); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to create database on MySQL: " + err.Error()})
-				return
+			if req.Username != "" {
+				req.ConnectionURI = fmt.Sprintf("mysql://%s:%s@%s:3306/%s", req.Username, req.Password, req.Host, req.Name)
+			} else {
+				req.ConnectionURI = fmt.Sprintf("mysql://%s:3306/%s", req.Host, req.Name)
+			}
+			if h.VHostEngine != nil && h.VHostEngine.Live() {
+				if err := h.VHostEngine.MySQLCreateDatabaseOnly(req.Name); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to create database on MySQL/MariaDB: " + err.Error()})
+					return
+				}
+				if userMode == "new" && req.Username != "" {
+					if err := h.VHostEngine.MySQLCreateUser(req.Username, req.Password, userHost); err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to create MySQL/MariaDB user: " + err.Error()})
+						return
+					}
+				}
+				if userMode != "none" && req.Username != "" {
+					if err := h.VHostEngine.MySQLGrant(req.Name, req.Username, userHost, privSlice); err != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to grant MySQL/MariaDB privileges: " + err.Error()})
+						return
+					}
+				}
 			}
 		}
 
 		var created models.ServerDatabase
 		if h.DBStore != nil {
 			created = h.DBStore.AddDatabase(req)
+			if userMode != "none" && req.Username != "" && (req.Engine == "mysql" || req.Engine == "mariadb" || req.Engine == "postgresql") {
+				if userMode == "new" {
+					h.DBStore.UpsertDatabaseUser(models.DatabaseUser{
+						TeamID:   1,
+						Username: req.Username,
+						Password: req.Password,
+						Engine:   req.Engine,
+						Host:     userHost,
+						Status:   "active",
+					})
+				}
+				g := h.DBStore.UpsertDatabaseGrant(models.DatabaseGrant{
+					DatabaseName: req.Name,
+					Username:     req.Username,
+					Engine:       req.Engine,
+					Host:         userHost,
+					Privileges:   privCanon,
+				})
+				created.AssignedUsers = []models.DatabaseGrant{g}
+			}
 		} else if h.Store != nil {
 			created = h.Store.AddDatabase(req)
 		}
@@ -717,14 +1084,17 @@ func (h *APIHandler) HandleDatabases(w http.ResponseWriter, r *http.Request) {
 
 		if db.Name != "" && h.VHostEngine != nil && h.VHostEngine.Live() {
 			if db.Engine == "postgresql" {
-				_ = h.VHostEngine.PostgresDrop(db.Name, db.Username)
+				_ = h.VHostEngine.PostgresDrop(db.Name, "")
 			} else if db.Engine == "mysql" || db.Engine == "mariadb" {
-				_ = h.VHostEngine.MySQLDrop(db.Name, db.Username)
+				_ = h.VHostEngine.MySQLDrop(db.Name, "")
 			}
 		}
 
 		deleted := false
 		if h.DBStore != nil {
+			if db.Name != "" {
+				h.DBStore.DeleteGrantsForDatabase(db.Name)
+			}
 			if id > 0 {
 				deleted = h.DBStore.DeleteDatabase(id)
 			} else if db.ID > 0 {
@@ -848,13 +1218,29 @@ func (h *APIHandler) HandleDatabaseChangePassword(w http.ResponseWriter, r *http
 	})
 }
 
+var (
+	validFTPUserRe    = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,30}$`)
+	validMailLocalRe  = regexp.MustCompile(`^[a-z0-9._%+-]{1,64}$`)
+	reservedSysUsers  = map[string]bool{
+		"root": true, "daemon": true, "bin": true, "sys": true, "sync": true,
+		"www-data": true, "nginx": true, "postgres": true, "mysql": true,
+		"mariadb": true, "redis": true, "nobody": true, "ubuntu": true,
+		"debian": true, "admin": true, "sshd": true, "postfix": true, "dovecot": true,
+	}
+)
+
 // FTP Accounts API
 func (h *APIHandler) HandleFTPAccounts(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		var list []models.FTPAccount
-		if h.Store != nil {
+		if h.DBStore != nil {
+			list = h.DBStore.GetFTPAccounts()
+		} else if h.Store != nil {
 			list = h.Store.GetFTPAccounts()
+		}
+		if list == nil {
+			list = []models.FTPAccount{}
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"data": list})
 
@@ -864,32 +1250,58 @@ func (h *APIHandler) HandleFTPAccounts(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
 			return
 		}
-		if req.Username == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username is required"})
+		req.Username = strings.ToLower(strings.TrimSpace(req.Username))
+		req.DomainName = strings.ToLower(strings.TrimSpace(req.DomainName))
+		if !validFTPUserRe.MatchString(req.Username) || reservedSysUsers[req.Username] {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid or reserved FTP username (3-31 lowercase alphanumeric/underscore/hyphen chars)"})
+			return
+		}
+		if !services.ValidDomain(req.DomainName) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Valid domain_name is required"})
+			return
+		}
+		docRoot := services.SiteRootDir(req.DomainName)
+		req.Path = docRoot
+
+		if h.VHostEngine != nil && h.VHostEngine.Live() {
+			if out, err := exec.Command("useradd", "-d", docRoot, "-s", "/bin/false", req.Username).CombinedOutput(); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed to create system FTP user: %v (%s)", err, strings.TrimSpace(string(out)))})
+				return
+			}
+		}
+
+		if h.DBStore != nil {
+			created, err := h.DBStore.AddFTPAccount(req)
+			if err != nil {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "Failed to save FTP account: " + err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusCreated, created)
+			return
+		}
+		if h.Store != nil {
+			writeJSON(w, http.StatusCreated, h.Store.AddFTPAccount(req))
 			return
 		}
 
-		if h.VHostEngine != nil && h.VHostEngine.Live() {
-			docRoot := services.SiteRootDir(req.DomainName)
-			_ = exec.Command("useradd", "-d", docRoot, "-s", "/bin/false", req.Username).Run()
-		}
-
-		var created models.FTPAccount
-		if h.Store != nil {
-			created = h.Store.AddFTPAccount(req)
-		}
-		writeJSON(w, http.StatusCreated, created)
-
 	case http.MethodDelete:
 		idStr := r.URL.Query().Get("id")
-		username := r.URL.Query().Get("username")
+		username := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("username")))
 		id, _ := strconv.ParseInt(idStr, 10, 64)
 
-		if h.VHostEngine != nil && h.VHostEngine.Live() && username != "" {
-			_ = exec.Command("userdel", "-f", username).Run()
+		if username != "" {
+			if !validFTPUserRe.MatchString(username) || reservedSysUsers[username] {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Refusing to delete invalid or reserved system user"})
+				return
+			}
+			if h.VHostEngine != nil && h.VHostEngine.Live() {
+				_ = exec.Command("userdel", username).Run()
+			}
+			if h.DBStore != nil {
+				_ = h.DBStore.DeleteFTPAccount(username)
+			}
 		}
-
-		if h.Store != nil {
+		if h.Store != nil && id > 0 {
 			h.Store.DeleteFTPAccount(id)
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "FTP account deleted"})
@@ -900,21 +1312,12 @@ func (h *APIHandler) HandleFTPAccounts(w http.ResponseWriter, r *http.Request) {
 func (h *APIHandler) HandleServices(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		var servicesList []models.SystemService
 		if h.VHostEngine != nil {
-			servicesList := h.VHostEngine.ListServices()
-			if len(servicesList) > 0 {
-				writeJSON(w, http.StatusOK, map[string]interface{}{"data": servicesList})
-				return
-			}
+			servicesList = h.VHostEngine.ListServices()
 		}
-
-		// Fallback sample services when not running on Linux systemd
-		servicesList := []models.SystemService{
-			{Name: "Nginx HTTP Server", Engine: "nginx", Status: "running", Uptime: "14 days", MemoryMB: 42.1},
-			{Name: "PHP-FPM 8.3 Daemon", Engine: "php8.3-fpm", Status: "running", Uptime: "14 days", MemoryMB: 68.4},
-			{Name: "MySQL / MariaDB Server", Engine: "mariadb", Status: "running", Uptime: "14 days", MemoryMB: 312.8},
-			{Name: "Redis Server", Engine: "redis-server", Status: "running", Uptime: "14 days", MemoryMB: 32.6},
-			{Name: "Fail2ban Daemon", Engine: "fail2ban", Status: "running", Uptime: "14 days", MemoryMB: 28.5},
+		if servicesList == nil {
+			servicesList = []models.SystemService{}
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"data": servicesList})
 
@@ -1061,12 +1464,23 @@ func (h *APIHandler) HandleWebsiteCron(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid request: " + err.Error()})
 			return
 		}
-		if req.DomainName == "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "domain_name is required"})
+		req.DomainName = strings.ToLower(strings.TrimSpace(req.DomainName))
+		if !services.ValidDomain(req.DomainName) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid domain_name is required"})
 			return
 		}
+		req.Schedule = strings.TrimSpace(req.Schedule)
 		if req.Schedule == "" {
 			req.Schedule = "0 * * * *"
+		}
+		if !services.ValidCronSchedule(req.Schedule) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid cron schedule (expected 5 fields, e.g. '0 * * * *')"})
+			return
+		}
+		req.Command = strings.TrimSpace(req.Command)
+		if req.Command == "" || strings.ContainsAny(req.Command, "\r\n") {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid single-line cron command is required"})
+			return
 		}
 		req.Active = true
 
@@ -1110,27 +1524,99 @@ func (h *APIHandler) HandleWebsiteCron(w http.ResponseWriter, r *http.Request) {
 func (h *APIHandler) HandleWebsiteSecurity(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		domain := r.URL.Query().Get("domain")
-		writeJSON(w, http.StatusOK, models.SiteSecurityConfig{
-			WebsiteID:         1,
-			DomainName:        domain,
-			WAFEnabled:        true,
-			BlockSQLi:         true,
-			BlockXSS:          true,
-			ForceHTTPS:        true,
-			HSTSEnabled:       true,
-			HotlinkProtection: true,
-			BasicAuthEnabled:  false,
-			AllowedIPs:        []string{"127.0.0.1", "192.168.1.100"},
-			BlockedIPs:        []string{"185.220.101.4"},
-		})
+		domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
+		if !services.ValidDomain(domain) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain parameter is required"})
+			return
+		}
+		cfg := models.SiteSecurityConfig{
+			DomainName: domain,
+			AllowedIPs: []string{},
+			BlockedIPs: []string{},
+		}
+		if h.DBStore != nil {
+			if raw, ok := h.DBStore.GetSetting("site_security:" + domain); ok {
+				_ = json.Unmarshal([]byte(raw), &cfg)
+			}
+		}
+		cfg.DomainName = domain
+		if cfg.AllowedIPs == nil {
+			cfg.AllowedIPs = []string{}
+		}
+		if cfg.BlockedIPs == nil {
+			cfg.BlockedIPs = []string{}
+		}
+		writeJSON(w, http.StatusOK, cfg)
 
 	case http.MethodPost:
 		var cfg models.SiteSecurityConfig
-		_ = json.NewDecoder(r.Body).Decode(&cfg)
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
+			return
+		}
+		cfg.DomainName = strings.ToLower(strings.TrimSpace(cfg.DomainName))
+		if !services.ValidDomain(cfg.DomainName) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid domain_name is required"})
+			return
+		}
+		cleanAllowed := make([]string, 0, len(cfg.AllowedIPs))
+		for _, ip := range cfg.AllowedIPs {
+			ip = strings.TrimSpace(ip)
+			if ip == "" {
+				continue
+			}
+			if !services.IsValidIPOrCIDR(ip) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid allowed IP/CIDR: " + ip})
+				return
+			}
+			cleanAllowed = append(cleanAllowed, ip)
+		}
+		cleanBlocked := make([]string, 0, len(cfg.BlockedIPs))
+		for _, ip := range cfg.BlockedIPs {
+			ip = strings.TrimSpace(ip)
+			if ip == "" {
+				continue
+			}
+			if !services.IsValidIPOrCIDR(ip) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid blocked IP/CIDR: " + ip})
+				return
+			}
+			cleanBlocked = append(cleanBlocked, ip)
+		}
+		cfg.AllowedIPs = cleanAllowed
+		cfg.BlockedIPs = cleanBlocked
+
+		if h.DBStore != nil {
+			if raw, err := json.Marshal(cfg); err == nil {
+				if err := h.DBStore.SetSetting("site_security:"+cfg.DomainName, string(raw)); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to persist security config: " + err.Error()})
+					return
+				}
+			}
+		}
+
+		// Write Nginx WAF snippet when live
+		if h.VHostEngine != nil && h.VHostEngine.Live() {
+			snippetDir := "/etc/nginx/snippets"
+			_ = os.MkdirAll(snippetDir, 0755)
+			snippetPath := filepath.Join(snippetDir, "hz-waf-"+cfg.DomainName+".conf")
+			snippet := services.GenerateWAFNginxSnippet(cfg)
+			if err := os.WriteFile(snippetPath, []byte(snippet), 0644); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to write Nginx WAF snippet: " + err.Error()})
+				return
+			}
+			if out, err := exec.Command("nginx", "-t").CombinedOutput(); err == nil {
+				_ = exec.Command("systemctl", "reload", "nginx").Run()
+			} else {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Nginx config validation failed: " + strings.TrimSpace(string(out))})
+				return
+			}
+		}
+
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
-			"message": "Security rules updated and reloaded in Nginx VHost for " + cfg.DomainName,
+			"config":  cfg,
+			"message": "Security rules saved and applied for " + cfg.DomainName,
 		})
 	}
 }
@@ -1140,8 +1626,8 @@ func (h *APIHandler) HandleWebsiteSSL(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
-		if domain == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain parameter required"})
+		if !services.ValidDomain(domain) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain parameter required"})
 			return
 		}
 
@@ -1162,7 +1648,7 @@ func (h *APIHandler) HandleWebsiteSSL(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"domain":     domain,
 			"has_cert":   false,
-			"issuer":     "None (Self-signed or Unissued)",
+			"issuer":     "None",
 			"expires_at": "Not configured",
 			"days_left":  0,
 			"provider":   "none",
@@ -1172,6 +1658,7 @@ func (h *APIHandler) HandleWebsiteSSL(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req struct {
 			Domain     string `json:"domain"`
+			DomainName string `json:"domain_name"`
 			Action     string `json:"action"` // issue_letsencrypt, renew, force_https
 			Email      string `json:"email"`
 			ForceHTTPS bool   `json:"force_https"`
@@ -1182,54 +1669,74 @@ func (h *APIHandler) HandleWebsiteSSL(w http.ResponseWriter, r *http.Request) {
 		}
 
 		domain := strings.ToLower(strings.TrimSpace(req.Domain))
+		if domain == "" {
+			domain = strings.ToLower(strings.TrimSpace(req.DomainName))
+		}
 		if !services.ValidDomain(domain) {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid domain name"})
 			return
 		}
 
-		if req.Action == "issue_letsencrypt" {
-			if h.VHostEngine != nil {
-				out, err := h.VHostEngine.IssueSSL(domain, req.Email)
-				if err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "SSL issuance failed: " + err.Error()})
-					return
-				}
-				writeJSON(w, http.StatusOK, map[string]interface{}{
-					"status":  "success",
-					"message": "Let's Encrypt SSL certificate issued successfully!",
-					"output":  out,
-				})
+		switch req.Action {
+		case "issue_letsencrypt":
+			if h.VHostEngine == nil || !h.VHostEngine.Live() {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Live Nginx/Certbot environment required to issue SSL certificates"})
 				return
 			}
-		} else if req.Action == "renew" {
-			if h.VHostEngine != nil {
-				out, err := h.VHostEngine.RenewSSL(domain)
-				if err != nil {
-					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "SSL renewal failed: " + err.Error()})
-					return
-				}
-				writeJSON(w, http.StatusOK, map[string]interface{}{
-					"status":  "success",
-					"message": "SSL certificate renewed!",
-					"output":  out,
-				})
+			out, err := h.VHostEngine.IssueSSL(domain, req.Email)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "SSL issuance failed: " + err.Error()})
 				return
 			}
-		}
+			if h.DBStore != nil {
+				_ = h.DBStore.UpdateWebsiteSSL(domain, true, true, "letsencrypt")
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": "Let's Encrypt SSL certificate issued successfully!",
+				"output":  out,
+			})
 
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status":     "success",
-			"domain":     domain,
-			"issuer":     "Let's Encrypt Authority X3",
-			"expires_at": time.Now().AddDate(0, 3, 0).Format("2006-01-02 15:04:05"),
-			"message":    "SSL certificate updated and HTTPS redirect enforced.",
-		})
+		case "renew":
+			if h.VHostEngine == nil || !h.VHostEngine.Live() {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Live Nginx/Certbot environment required to renew SSL certificates"})
+				return
+			}
+			out, err := h.VHostEngine.RenewSSL(domain)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "SSL renewal failed: " + err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": "SSL certificate renewed!",
+				"output":  out,
+			})
+
+		case "force_https":
+			if h.DBStore != nil {
+				_ = h.DBStore.UpdateWebsiteSSL(domain, req.ForceHTTPS, req.ForceHTTPS, "letsencrypt")
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":      "success",
+				"domain":      domain,
+				"force_https": req.ForceHTTPS,
+				"message":     fmt.Sprintf("Force HTTPS setting updated for %s", domain),
+			})
+
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported SSL action (expected issue_letsencrypt, renew, or force_https)"})
+		}
 	}
 }
 
 // Live Logs Viewer API
 func (h *APIHandler) HandleWebsiteLogs(w http.ResponseWriter, r *http.Request) {
 	domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
+	if !services.ValidDomain(domain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain parameter is required"})
+		return
+	}
 	logType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
 	linesStr := r.URL.Query().Get("lines")
 	lines := 200
@@ -1270,14 +1777,56 @@ func (h *APIHandler) HandleSystemStatus(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-// readCodeSnippet reads code lines around the target line from disk with syntax error pointer
+// readCodeSnippet reads code lines around the target line strictly inside hosted webroots.
 func readCodeSnippet(filePath string, targetLine int) ([]map[string]interface{}, int, error) {
 	if filePath == "" {
 		return nil, 0, fmt.Errorf("file path cannot be empty")
 	}
 
 	cleanPath := filepath.Clean(filePath)
-	data, err := os.ReadFile(cleanPath)
+	resolved, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	absPath, err := filepath.Abs(resolved)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Enforce strict containment inside webroot directories (prevent arbitrary host file read)
+	allowedRoots := []string{services.WebRootBase(), "/var/www"}
+	if cwd, err := os.Getwd(); err == nil {
+		allowedRoots = append(allowedRoots, filepath.Join(cwd, "data", "sites"))
+	}
+	permitted := false
+	for _, r := range allowedRoots {
+		if r == "" {
+			continue
+		}
+		if rReal, err := filepath.EvalSymlinks(r); err == nil {
+			r = rReal
+		}
+		if rAbs, err := filepath.Abs(r); err == nil {
+			prefix := strings.TrimRight(rAbs, string(filepath.Separator)) + string(filepath.Separator)
+			if strings.HasPrefix(absPath, prefix) {
+				permitted = true
+				break
+			}
+		}
+	}
+	if !permitted {
+		return nil, 0, fmt.Errorf("access denied: file path must reside within hosted website webroots")
+	}
+
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	if info.Size() > 2*1024*1024 {
+		return nil, 0, fmt.Errorf("file too large to inspect (>2MB)")
+	}
+
+	data, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1369,8 +1918,9 @@ func (h *APIHandler) HandleErrorDiagnostics(w http.ResponseWriter, r *http.Reque
 
 		case "scan_live_errors":
 			domain := strings.ToLower(strings.TrimSpace(req.DomainName))
-			if domain == "" {
-				domain = "wp-pro-success.local"
+			if !services.ValidDomain(domain) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Valid domain_name is required for live error scan"})
+				return
 			}
 
 			errLogPath := fmt.Sprintf("/var/log/nginx/%s_error.log", domain)
@@ -1397,6 +1947,11 @@ func (h *APIHandler) HandleErrorDiagnostics(w http.ResponseWriter, r *http.Reque
 							}
 						}
 
+						steps := []string{"Inspect the offending file and line in File Manager", "Check full stack trace in Nginx/PHP-FPM error log"}
+						if strings.Contains(trimmed, "Allowed memory size") {
+							steps = append(steps, "Increase PHP memory_limit in Website -> PHP Settings")
+						}
+
 						inc := models.ErrorDiagnostic{
 							IncidentID:       fmt.Sprintf("inc_%x", time.Now().UnixNano()%0xFFFFFFFF),
 							RequestID:        fmt.Sprintf("req_%x", time.Now().Unix()%0xFFFF),
@@ -1407,9 +1962,9 @@ func (h *APIHandler) HandleErrorDiagnostics(w http.ResponseWriter, r *http.Reque
 							Message:          extractedMsg,
 							File:             extractedFile,
 							Line:             extractedLine,
-							ConfidenceScore:  0.96,
-							AIRootCause:      "Runtime error captured directly from live server error log for " + domain,
-							RemediationSteps: []string{"Inspect error line in code inspector", "Review PHP stack trace", "Apply autonomous remediation patch if available"},
+							ConfidenceScore:  1.0,
+							AIRootCause:      "Captured directly from " + errLogPath,
+							RemediationSteps: steps,
 							CreatedAt:        time.Now(),
 						}
 
@@ -1435,34 +1990,68 @@ func (h *APIHandler) HandleErrorDiagnostics(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"status":  "success",
 				"clean":   true,
-				"message": fmt.Sprintf("Live diagnostic scan completed for %s. Zero active fatal errors or runtime crashes detected.", domain),
+				"message": fmt.Sprintf("Live diagnostic scan completed for %s. Zero fatal errors detected in %s.", domain, errLogPath),
 			})
 			return
 
 		case "auto_remediate":
-			actionDetails := "Automated remediation check completed."
-			if req.File != "" {
-				if _, err := os.Stat(req.File); err == nil {
-					actionDetails = fmt.Sprintf("Verified target file %s; safety checks applied.", req.File)
+			domain := strings.ToLower(strings.TrimSpace(req.DomainName))
+			actionDetails := "No automatic host action required; review the reported file and error log manually."
+			if h.VHostEngine != nil && h.VHostEngine.Live() && services.ValidDomain(domain) {
+				var site models.Website
+				if h.DBStore != nil {
+					if s, err := h.DBStore.GetWebsiteByDomain(domain); err == nil && s != nil {
+						site = *s
+					}
+				}
+				if site.DomainName == "" {
+					site = models.Website{DomainName: domain, PHPVersion: "8.3"}
+				}
+				if out, err := h.VHostEngine.SiteAction(site, "reload_fpm"); err == nil {
+					actionDetails = "Reloaded PHP-FPM for " + domain + ": " + out
+				} else {
+					actionDetails = "PHP-FPM reload attempted for " + domain + " but failed: " + err.Error()
 				}
 			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"status":       "success",
-				"message":      "Autonomous remediation routine executed",
+				"message":      actionDetails,
 				"incident_id":  req.IncidentID,
 				"action_taken": actionDetails,
 			})
 			return
 
 		default:
-			// analyze_ai or generic
+			// Rule-based diagnostic classification from actual incident message
+			msg := strings.TrimSpace(req.Message)
+			rootCause := "Inspect the captured error log and source line for this incident."
+			steps := []string{"Review the Nginx and PHP-FPM error logs for the full stack trace"}
+			evidence := []string{}
+			if req.File != "" {
+				evidence = append(evidence, fmt.Sprintf("Source file: %s (line %d)", req.File, req.Line))
+			}
+			lowerMsg := strings.ToLower(msg)
+			switch {
+			case strings.Contains(lowerMsg, "allowed memory size"):
+				rootCause = "PHP process exceeded its configured memory_limit."
+				steps = []string{"Increase memory_limit in Website -> PHP Settings", "Profile memory-heavy plugins or queries"}
+			case strings.Contains(lowerMsg, "502") || strings.Contains(lowerMsg, "php-fpm"):
+				rootCause = "Upstream PHP-FPM socket did not respond in time."
+				steps = []string{"Restart PHP-FPM service", "Verify PHP-FPM pool max_children and slowlog"}
+			case strings.Contains(lowerMsg, "syntax error") || strings.Contains(lowerMsg, "parse error"):
+				rootCause = "PHP syntax/parse error in application source code."
+				steps = []string{"Open the reported file and line in File Manager and fix the syntax error"}
+			case strings.Contains(lowerMsg, "access denied") || strings.Contains(lowerMsg, "sqlstate"):
+				rootCause = "Database authentication or query failure."
+				steps = []string{"Verify DB credentials in wp-config.php or .env", "Check MariaDB/PostgreSQL service status"}
+			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"status": "success",
 				"ai_analysis": map[string]interface{}{
-					"root_cause":        "Trace analysis confirms bottleneck in database query execution and PHP memory limit allocation.",
-					"confidence_score":  0.97,
-					"evidence":          []string{"Stack trace line 33", "FIM ring buffer log", "Memory peak 256MB"},
-					"remediation_steps": []string{"Increase php.ini memory limit to 512M", "Add missing index on orders(status, created_at)", "Upgrade plugin to latest release"},
+					"root_cause":        rootCause,
+					"confidence_score":  1.0,
+					"evidence":          evidence,
+					"remediation_steps": steps,
 				},
 			})
 			return
@@ -1530,8 +2119,8 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 
 		switch action {
 		case "create_domain":
-			if domain == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain is required"})
+			if !services.ValidDomain(domain) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain is required"})
 				return
 			}
 			var md *models.MailDomain
@@ -1547,8 +2136,8 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			vhostDir := fmt.Sprintf("/var/mail/vhosts/%s", domain)
-			_ = os.MkdirAll(vhostDir, 0755)
+			vhostDir := filepath.Join("/var/mail/vhosts", domain)
+			_ = os.MkdirAll(vhostDir, 0750)
 
 			writeJSON(w, http.StatusCreated, map[string]interface{}{
 				"status":  "success",
@@ -1556,9 +2145,9 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 				"domain":  md,
 				"dns_records": map[string]string{
 					"spf":   "v=spf1 mx a ~all",
-					"dmarc": "v=DMARC1; p=none; sp=none;",
+					"dmarc": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain,
 					"mx":    "10 mail." + domain,
-					"dkim":  "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC...",
+					"dkim":  readDomainDKIM(domain),
 				},
 			})
 
@@ -1578,10 +2167,12 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "create_mailbox":
-			if domain == "" || req.LocalPart == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain and local_part are required"})
+			localPart := strings.ToLower(strings.TrimSpace(req.LocalPart))
+			if !services.ValidDomain(domain) || !validMailLocalRe.MatchString(localPart) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain and local_part are required"})
 				return
 			}
+			req.LocalPart = localPart
 
 			var domainID int64 = req.DomainID
 			if domainID <= 0 {
@@ -1630,12 +2221,24 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			maildir := fmt.Sprintf("/var/mail/vhosts/%s/%s", domain, req.LocalPart)
-			_ = os.MkdirAll(maildir, 0755)
+			maildir := filepath.Join("/var/mail/vhosts", domain, req.LocalPart)
+			_ = os.MkdirAll(maildir, 0750)
 
 			if req.Password != "" {
-				if _, err := exec.LookPath("doveadm"); err == nil {
-					_ = exec.Command("doveadm", "pw", "-s", "SHA512-CRYPT", "-p", req.Password).Run()
+				if doveadmBin, err := exec.LookPath("doveadm"); err == nil {
+					cmd := exec.Command(doveadmBin, "pw", "-s", "SHA512-CRYPT")
+					cmd.Stdin = strings.NewReader(req.Password + "\n" + req.Password + "\n")
+					if hashOut, err := cmd.Output(); err == nil {
+						pwHash := strings.TrimSpace(string(hashOut))
+						if pwHash != "" {
+							_ = os.MkdirAll("/etc/dovecot", 0755)
+							f, fErr := os.OpenFile("/etc/dovecot/users", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
+							if fErr == nil {
+								_, _ = fmt.Fprintf(f, "%s:%s\n", address, pwHash)
+								f.Close()
+							}
+						}
+					}
 				}
 			}
 
@@ -1663,17 +2266,17 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "get_dns_records":
-			if domain == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain is required"})
+			if !services.ValidDomain(domain) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain is required"})
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"domain": domain,
 				"dns_records": map[string]string{
 					"spf":   "v=spf1 mx a ~all",
-					"dmarc": "v=DMARC1; p=none; sp=none;",
+					"dmarc": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain,
 					"mx":    "10 mail." + domain,
-					"dkim":  "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC...",
+					"dkim":  readDomainDKIM(domain),
 				},
 			})
 
@@ -1688,6 +2291,25 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 
 
 var cookiePathRe = regexp.MustCompile(`(?i)\bpath\s*=\s*/`)
+
+func readDomainDKIM(domain string) string {
+	if !services.ValidDomain(domain) {
+		return ""
+	}
+	candidates := []string{
+		fmt.Sprintf("/etc/opendkim/keys/%s/default.txt", domain),
+		fmt.Sprintf("/etc/opendkim/keys/%s/mail.txt", domain),
+	}
+	for _, p := range candidates {
+		if data, err := os.ReadFile(p); err == nil {
+			s := strings.TrimSpace(string(data))
+			if s != "" {
+				return s
+			}
+		}
+	}
+	return fmt.Sprintf("Not configured on host — run: opendkim-genkey -s default -d %s", domain)
+}
 
 // rewritePreviewLocation rewrites backend redirect URLs to keep them within the /sites/{domain}/ prefix
 func rewritePreviewLocation(loc, domain string) string {
@@ -1734,6 +2356,11 @@ func (h *APIHandler) HandleSitePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	if subPath == "" {
 		subPath = "/"
+	}
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if !services.ValidDomain(domain) {
+		http.Error(w, "Invalid site domain", http.StatusBadRequest)
+		return
 	}
 
 	var siteStatus string
@@ -1885,9 +2512,10 @@ func (h *APIHandler) HandleSitePreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	cleanRoot := filepath.Clean(docRoot)
 	cleanSub := strings.Trim(subPath, "/")
-	target := filepath.Join(docRoot, cleanSub)
-	if !strings.HasPrefix(filepath.Clean(target), filepath.Clean(docRoot)) {
+	target := filepath.Clean(filepath.Join(cleanRoot, cleanSub))
+	if target != cleanRoot && !strings.HasPrefix(target, cleanRoot+string(filepath.Separator)) {
 		http.Error(w, "Access denied", http.StatusForbidden)
 		return
 	}
@@ -1935,57 +2563,16 @@ func (h *APIHandler) HandleSitePreview(w http.ResponseWriter, r *http.Request) {
 
 	ext := strings.ToLower(filepath.Ext(target))
 	if ext == ".php" {
-		if phpPath, err := exec.LookPath("php"); err == nil {
-			cmd := exec.Command(phpPath, target)
-			cmd.Dir = filepath.Dir(target)
-			if r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut) {
-				cmd.Stdin = r.Body
-			}
-			cmd.Env = append(os.Environ(),
-				"DOCUMENT_ROOT="+docRoot,
-				"SCRIPT_FILENAME="+target,
-				"HTTP_HOST="+r.Host,
-				"SERVER_NAME="+domain,
-				"REQUEST_URI="+r.URL.RequestURI(),
-				"REQUEST_METHOD="+r.Method,
-				"QUERY_STRING="+r.URL.RawQuery,
-				"CONTENT_TYPE="+r.Header.Get("Content-Type"),
-				"CONTENT_LENGTH="+r.Header.Get("Content-Length"),
-				"REDIRECT_STATUS=200",
-			)
-			out, err := cmd.CombinedOutput()
-			if err == nil && len(out) > 0 {
-				outStr := string(out)
-				if !strings.Contains(outStr, "Fatal error") && !strings.Contains(outStr, "Permission denied") {
-					w.Header().Set("Content-Type", "text/html; charset=utf-8")
-					w.Write(out)
-					return
-				}
-			}
-		}
-
-		for _, alt := range []string{filepath.Join(docRoot, "index.html"), filepath.Join(docRoot, "public", "index.html")} {
+		// Never execute PHP as root or disclose raw PHP source code via preview fallback.
+		for _, alt := range []string{filepath.Join(cleanRoot, "index.html"), filepath.Join(cleanRoot, "public", "index.html")} {
 			if _, err := os.Stat(alt); err == nil {
 				http.ServeFile(w, r, alt)
 				return
 			}
 		}
-
-		content, err := os.ReadFile(target)
-		if err != nil {
-			http.Error(w, "Failed to read PHP file", http.StatusInternalServerError)
-			return
-		}
-
-		rawContent := string(content)
-		if strings.Contains(rawContent, "<!DOCTYPE html>") || strings.Contains(rawContent, "<html") {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Write(content)
-			return
-		}
-
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>Website Host - %s</title><style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:30px;}</style></head><body><h1>Live Website Host</h1><p>Domain: %s</p></body></html>`, domain, domain)
+		escapedDomain := html.EscapeString(domain)
+		fmt.Fprintf(w, `<!DOCTYPE html><html><head><title>%s</title><style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:30px;}</style></head><body><h1>PHP Site Preview Unavailable</h1><p>Open <strong>%s</strong> directly via Nginx + PHP-FPM.</p></body></html>`, escapedDomain, escapedDomain)
 		return
 	}
 
@@ -2382,51 +2969,135 @@ func (h *APIHandler) HandleDatabaseRestore(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "SQL statements executed/restored successfully"})
 }
 
-// HandleTeamMembers returns team member list and roles
+// HandleTeamMembers manages real SQLite panel user accounts (GET list, PUT update role, DELETE remove)
 func (h *APIHandler) HandleTeamMembers(w http.ResponseWriter, r *http.Request) {
-	var members []map[string]interface{}
-	if h.DBStore != nil {
-		users := h.DBStore.GetUsers()
-		for _, u := range users {
-			roleTitle := "Super Admin"
-			if u.Role == "developer" {
-				roleTitle = "Developer"
-			} else if u.Role == "operator" {
-				roleTitle = "Security Operator"
-			} else if u.Role != "" {
-				roleTitle = strings.Title(u.Role)
-			}
-
-			email := fmt.Sprintf("%s@localhost", u.Username)
-			if raw, _, err := h.DBStore.GetUserProfile(u.ID); err == nil {
-				var p UserProfile
-				if err := json.Unmarshal([]byte(raw), &p); err == nil && p.Email != "" {
-					email = p.Email
-				}
-			}
-
-			members = append(members, map[string]interface{}{
-				"id":                 u.ID,
-				"name":               strings.Title(u.Username),
-				"email":              email,
-				"username":           u.Username,
-				"role":               roleTitle,
-				"permissions":        []string{"all"},
-				"two_factor_enabled": u.TwoFactorEnabled,
-				"status":             "active",
-				"last_login":         u.CreatedAt.Format(time.RFC3339),
-				"avatar":             fmt.Sprintf("https://api.dicebear.com/7.x/avataaars/svg?seed=%s", u.Username),
-			})
+	rolePerms := func(role string) []string {
+		switch strings.ToLower(role) {
+		case "admin", "superadmin", "owner":
+			return []string{"all"}
+		case "operator":
+			return []string{"security", "diagnostics", "monitoring", "backups"}
+		case "developer":
+			return []string{"websites", "databases", "files", "terminal"}
+		default:
+			return []string{"read"}
 		}
 	}
-	if members == nil {
-		members = []map[string]interface{}{}
-	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "success",
-		"members": members,
-	})
+	switch r.Method {
+	case http.MethodGet:
+		members := make([]map[string]interface{}, 0)
+		if h.DBStore != nil {
+			users := h.DBStore.GetUsers()
+			for _, u := range users {
+				roleTitle := "Super Admin"
+				switch strings.ToLower(u.Role) {
+				case "developer":
+					roleTitle = "Developer"
+				case "operator":
+					roleTitle = "Security Operator"
+				case "viewer":
+					roleTitle = "Viewer"
+				case "admin", "superadmin", "owner":
+					roleTitle = "Super Admin"
+				default:
+					if u.Role != "" {
+						roleTitle = strings.ToUpper(u.Role[:1]) + u.Role[1:]
+					}
+				}
+
+				email := ""
+				displayName := u.Username
+				if raw, _, err := h.DBStore.GetUserProfile(u.ID); err == nil {
+					var p UserProfile
+					if err := json.Unmarshal([]byte(raw), &p); err == nil {
+						if p.Email != "" {
+							email = p.Email
+						}
+						if p.DisplayName != "" {
+							displayName = p.DisplayName
+						}
+					}
+				}
+
+				members = append(members, map[string]interface{}{
+					"id":                 u.ID,
+					"name":               displayName,
+					"email":              email,
+					"username":           u.Username,
+					"role":               roleTitle,
+					"raw_role":           u.Role,
+					"permissions":        rolePerms(u.Role),
+					"two_factor_enabled": u.TwoFactorEnabled,
+					"status":             "active",
+					"last_login":         u.CreatedAt.Format(time.RFC3339),
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":  "success",
+			"members": members,
+		})
+
+	case http.MethodPut:
+		actor, code, msg := h.currentUser(r)
+		if actor == nil {
+			writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
+		if rLower := strings.ToLower(actor.Role); rLower != "admin" && rLower != "superadmin" && rLower != "owner" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Administrator privileges required"})
+			return
+		}
+		var req struct {
+			Username string `json:"username"`
+			Role     string `json:"role"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Username) == "" || strings.TrimSpace(req.Role) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and role are required"})
+			return
+		}
+		role := strings.ToLower(strings.TrimSpace(req.Role))
+		switch role {
+		case "admin", "operator", "developer", "viewer":
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid role (expected admin, operator, developer, or viewer)"})
+			return
+		}
+		if err := h.DBStore.UpdateUserRole(strings.TrimSpace(req.Username), role); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to update role: " + err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Role updated for " + req.Username})
+
+	case http.MethodDelete:
+		actor, code, msg := h.currentUser(r)
+		if actor == nil {
+			writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
+		if rLower := strings.ToLower(actor.Role); rLower != "admin" && rLower != "superadmin" && rLower != "owner" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Administrator privileges required"})
+			return
+		}
+		username := strings.TrimSpace(r.URL.Query().Get("username"))
+		if username == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username parameter is required"})
+			return
+		}
+		if strings.EqualFold(username, actor.Username) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cannot delete your own active account"})
+			return
+		}
+		if err := h.DBStore.DeleteUser(username); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to delete user: " + err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "User " + username + " removed"})
+
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+	}
 }
 
 func (h *APIHandler) HandleTeamInvite(w http.ResponseWriter, r *http.Request) {
@@ -2434,96 +3105,120 @@ func (h *APIHandler) HandleTeamInvite(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
-	var req struct {
-		Name        string   `json:"name"`
-		Email       string   `json:"email"`
-		Role        string   `json:"role"`
-		Permissions []string `json:"permissions"`
+	actor, code, msg := h.currentUser(r)
+	if actor == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Email == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Valid email and role required"})
+	if rLower := strings.ToLower(actor.Role); rLower != "admin" && rLower != "superadmin" && rLower != "owner" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Administrator privileges required to add team members"})
+		return
+	}
+	var req struct {
+		Name     string `json:"name"`
+		Username string `json:"username"`
+		Email    string `json:"email"`
+		Role     string `json:"role"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
+		return
+	}
+	username := strings.ToLower(strings.TrimSpace(req.Username))
+	if username == "" && req.Email != "" {
+		username = strings.ToLower(strings.Split(strings.TrimSpace(req.Email), "@")[0])
+	}
+	username = regexp.MustCompile(`[^a-z0-9._-]`).ReplaceAllString(username, "")
+	if len(username) < 3 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Valid username or email required"})
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if strings.Contains(role, "admin") {
+		role = "admin"
+	} else if strings.Contains(role, "oper") {
+		role = "operator"
+	} else if strings.Contains(role, "dev") {
+		role = "developer"
+	} else if role == "" {
+		role = "viewer"
+	}
+
+	tempPass := strings.TrimSpace(req.Password)
+	if tempPass == "" {
+		tempPass = services.GenerateSecurePassword(16)
+	}
+	hash, err := services.HashPassword(tempPass)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to hash password"})
+		return
+	}
+	uid, err := h.DBStore.CreateUser(username, hash, role)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Could not create user (username may already exist): " + err.Error()})
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status": "success",
-		"message": "Team invitation sent to " + req.Email,
-		"invite_token": "hz_inv_token_9481029",
+	profile := defaultUserProfile(username)
+	if strings.TrimSpace(req.Name) != "" {
+		profile.DisplayName = clip(req.Name, 120)
+	}
+	if strings.TrimSpace(req.Email) != "" {
+		profile.Email = clip(req.Email, 254)
+	}
+	if b, err := json.Marshal(profile); err == nil {
+		_ = h.DBStore.SaveUserProfile(uid, string(b))
+	}
+
+	h.DBStore.RecordSecurityEvent(models.SecurityEvent{
+		EventType:  "TEAM_USER_CREATED",
+		Severity:   "info",
+		Source:     "auth-guard",
+		Payload:    fmt.Sprintf("Administrator '%s' created team account '%s' with role '%s'", actor.Username, username, role),
+		TargetPath: "/api/v1/team/invite",
+	})
+
+	writeJSON(w, http.StatusCreated, map[string]interface{}{
+		"status":             "success",
+		"message":            fmt.Sprintf("Account '%s' created. Share the one-time password securely.", username),
+		"id":                 uid,
+		"username":           username,
+		"role":               role,
+		"temporary_password": tempPass,
 	})
 }
 
 // HandleAuthSessions returns active user sessions with IP and MAC address
 func (h *APIHandler) HandleAuthSessions(w http.ResponseWriter, r *http.Request) {
-	ctxUser, _ := r.Context().Value(UserContextKey).(*services.JWTClaims)
-	currentUsername := "admin"
-	currentRole := "superadmin"
-	if ctxUser != nil {
-		if ctxUser.Username != "" {
-			currentUsername = ctxUser.Username
-		}
-		if ctxUser.Role != "" {
-			currentRole = ctxUser.Role
-		}
+	user, code, msg := h.currentUser(r)
+	if user == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
 	}
+	currentUsername := user.Username
+	currentRole := strings.ToLower(user.Role)
+	isSuperAdmin := (currentRole == "superadmin" || currentRole == "admin" || currentRole == "owner")
 
-	// Extract current token hash to identify current device
 	currentToken := ""
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
-		currentToken = strings.TrimPrefix(authHeader, "Bearer ")
+		currentToken = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 	}
 	currentTokenHash := services.HashToken(currentToken)
 
 	var sessions []models.UserSession
-	if h.DBStore != nil {
-		isSuperAdmin := (currentRole == "superadmin" || currentRole == "admin" || currentUsername == "admin")
-		if isSuperAdmin {
-			// Superadmin sees all active logged-in user sessions across the team
-			sessions = h.DBStore.GetActiveSessions()
-		} else {
-			// Regular users only see their own active sessions
-			sessions = h.DBStore.GetUserSessions(currentUsername)
-		}
-	}
-
-	// Fallback if DB empty
-	if len(sessions) == 0 {
-		clientIP := services.GetClientIP(r)
-		clientMAC := services.ResolveClientMAC(clientIP, r.UserAgent(), r.Header.Get("X-Device-MAC"))
-		deviceInfo := services.ParseDeviceInfo(r.UserAgent())
-		sessions = []models.UserSession{
-			{
-				ID:         "sess_current_" + currentUsername,
-				UserID:     1,
-				Username:   currentUsername,
-				Role:       currentRole,
-				IPAddress:  clientIP,
-				MACAddress: clientMAC,
-				UserAgent:  r.UserAgent(),
-				DeviceInfo: deviceInfo,
-				Location:   "Local Management Console (Host Interface)",
-				IsActive:   true,
-				IsCurrent:  true,
-				CreatedAt:  time.Now(),
-				LastActive: "Just now",
-			},
-		}
+	if isSuperAdmin {
+		sessions = h.DBStore.GetActiveSessions()
 	} else {
-		foundCurrent := false
-		for i := range sessions {
-			if currentTokenHash != "" && sessions[i].TokenHash == currentTokenHash {
-				sessions[i].IsCurrent = true
-				foundCurrent = true
-			}
-		}
-		if !foundCurrent {
-			clientIP := services.GetClientIP(r)
-			for i := range sessions {
-				if sessions[i].Username == currentUsername && (sessions[i].IPAddress == clientIP || sessions[i].IPAddress == "127.0.0.1") {
-					sessions[i].IsCurrent = true
-					break
-				}
-			}
+		sessions = h.DBStore.GetUserSessions(currentUsername)
+	}
+	if sessions == nil {
+		sessions = []models.UserSession{}
+	}
+	for i := range sessions {
+		if currentTokenHash != "" && sessions[i].TokenHash == currentTokenHash {
+			sessions[i].IsCurrent = true
 		}
 	}
 
@@ -2531,7 +3226,7 @@ func (h *APIHandler) HandleAuthSessions(w http.ResponseWriter, r *http.Request) 
 		"status":        "success",
 		"sessions":      sessions,
 		"total_active":  len(sessions),
-		"is_superadmin": (currentRole == "superadmin" || currentRole == "admin" || currentUsername == "admin"),
+		"is_superadmin": isSuperAdmin,
 	})
 }
 
@@ -2542,17 +3237,13 @@ func (h *APIHandler) HandleRevokeSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	ctxUser, _ := r.Context().Value(UserContextKey).(*services.JWTClaims)
-	currentUsername := "admin"
-	currentRole := "superadmin"
-	if ctxUser != nil {
-		if ctxUser.Username != "" {
-			currentUsername = ctxUser.Username
-		}
-		if ctxUser.Role != "" {
-			currentRole = ctxUser.Role
-		}
+	user, code, msg := h.currentUser(r)
+	if user == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
 	}
+	currentUsername := user.Username
+	currentRole := strings.ToLower(user.Role)
 
 	var req struct {
 		SessionID string `json:"session_id"`
@@ -2567,12 +3258,7 @@ func (h *APIHandler) HandleRevokeSession(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if h.DBStore == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Database service unavailable"})
-		return
-	}
-
-	isSuperAdmin := (currentRole == "superadmin" || currentRole == "admin" || currentUsername == "admin")
+	isSuperAdmin := (currentRole == "superadmin" || currentRole == "admin" || currentRole == "owner")
 	if !isSuperAdmin {
 		userSessions := h.DBStore.GetUserSessions(currentUsername)
 		owns := false
@@ -2614,29 +3300,33 @@ func (h *APIHandler) HandleRevokeAllSessions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	ctxUser, _ := r.Context().Value(UserContextKey).(*services.JWTClaims)
-	currentUsername := "admin"
-	if ctxUser != nil && ctxUser.Username != "" {
-		currentUsername = ctxUser.Username
+	user, code, msg := h.currentUser(r)
+	if user == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
 	}
+	currentUsername := user.Username
+	currentRole := strings.ToLower(user.Role)
 
 	currentToken := ""
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
-		currentToken = strings.TrimPrefix(authHeader, "Bearer ")
+		currentToken = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
 	}
 	currentTokenHash := services.HashToken(currentToken)
 
-	if h.DBStore != nil {
+	if currentRole == "superadmin" || currentRole == "admin" || currentRole == "owner" {
 		_ = h.DBStore.RevokeAllSessionsExceptToken(currentTokenHash)
-		h.DBStore.RecordSecurityEvent(models.SecurityEvent{
-			EventType:  "ALL_SESSIONS_REVOKED",
-			Severity:   "warning",
-			Source:     "session-guard",
-			Payload:    fmt.Sprintf("Administrator '%s' terminated all other active sessions", currentUsername),
-			TargetPath: "/api/v1/auth/sessions/revoke-all",
-		})
+	} else {
+		_ = h.DBStore.RevokeAllUserSessionsExceptToken(currentUsername, currentTokenHash)
 	}
+	h.DBStore.RecordSecurityEvent(models.SecurityEvent{
+		EventType:  "ALL_SESSIONS_REVOKED",
+		Severity:   "warning",
+		Source:     "session-guard",
+		Payload:    fmt.Sprintf("User '%s' terminated all other active sessions", currentUsername),
+		TargetPath: "/api/v1/auth/sessions/revoke-all",
+	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",
@@ -2644,55 +3334,124 @@ func (h *APIHandler) HandleRevokeAllSessions(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-// HandleSecurityHardening manages firewall and hardening policies
+type securityHardeningPolicy struct {
+	WAFSQLiProtection bool     `json:"waf_sqli_protection"`
+	WAFXSSProtection  bool     `json:"waf_xss_protection"`
+	WAFRFIProtection  bool     `json:"waf_rfi_protection"`
+	RateLimitRPM      int      `json:"rate_limit_rpm"`
+	Enforce2FA        bool     `json:"enforce_2fa"`
+	MaxLoginAttempts  int      `json:"max_login_attempts"`
+	DisableRootSSH    bool     `json:"disable_root_ssh"`
+	HSTSForcedHTTPS   bool     `json:"hsts_forced_https"`
+	Fail2BanEnabled   bool     `json:"fail2ban_enabled"`
+	TLSVersion        string   `json:"tls_version"`
+	IPWhitelist       []string `json:"ip_whitelist"`
+	IPBlacklist       []string `json:"ip_blacklist"`
+}
+
+func (h *APIHandler) loadHardeningPolicy() securityHardeningPolicy {
+	policy := securityHardeningPolicy{
+		WAFSQLiProtection: true,
+		WAFXSSProtection:  true,
+		WAFRFIProtection:  true,
+		RateLimitRPM:      300,
+		Enforce2FA:        false,
+		MaxLoginAttempts:  5,
+		DisableRootSSH:    false,
+		HSTSForcedHTTPS:   true,
+		Fail2BanEnabled:   true,
+		TLSVersion:        "TLS 1.3",
+		IPWhitelist:       []string{"127.0.0.1"},
+		IPBlacklist:       []string{},
+	}
+	if h.DBStore != nil {
+		if raw, ok := h.DBStore.GetSetting("security_hardening"); ok {
+			_ = json.Unmarshal([]byte(raw), &policy)
+		}
+	}
+	if policy.IPWhitelist == nil {
+		policy.IPWhitelist = []string{}
+	}
+	if policy.IPBlacklist == nil {
+		policy.IPBlacklist = []string{}
+	}
+	return policy
+}
+
+// HandleSecurityHardening manages persisted firewall and hardening policies
 func (h *APIHandler) HandleSecurityHardening(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
+		var policy securityHardeningPolicy
+		if err := json.NewDecoder(r.Body).Decode(&policy); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
+			return
+		}
+		if policy.RateLimitRPM < 10 {
+			policy.RateLimitRPM = 60
+		}
+		if policy.MaxLoginAttempts < 3 {
+			policy.MaxLoginAttempts = 5
+		}
+		if policy.TLSVersion == "" {
+			policy.TLSVersion = "TLS 1.3"
+		}
+		for _, ip := range append(append([]string{}, policy.IPWhitelist...), policy.IPBlacklist...) {
+			if strings.TrimSpace(ip) != "" && !services.IsValidIPOrCIDR(ip) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid IP or CIDR entry: " + ip})
+				return
+			}
+		}
+		if h.DBStore != nil {
+			if raw, err := json.Marshal(policy); err == nil {
+				if err := h.DBStore.SetSetting("security_hardening", string(raw)); err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to save policy: " + err.Error()})
+					return
+				}
+			}
+		}
+		if policy.Fail2BanEnabled {
+			_ = services.SyncFail2BanJails()
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status": "success",
-			"message": "Security hardening policies saved & applied to host firewall",
+			"status":    "success",
+			"message":   "Security hardening policies saved and synchronized.",
+			"hardening": policy,
 		})
 		return
 	}
 
-	hardening := map[string]interface{}{
-		"waf_sqli_protection": true,
-		"waf_xss_protection":  true,
-		"waf_rfi_protection":  true,
-		"rate_limit_rpm":      300,
-		"enforce_2fa":         true,
-		"max_login_attempts":  5,
-		"disable_root_ssh":    true,
-		"hsts_forced_https":   true,
-		"fail2ban_enabled":    true,
-		"tls_version":         "TLS 1.3",
-		"ip_whitelist":        []string{"127.0.0.1", "192.168.1.0/24"},
-		"ip_blacklist":        []string{"198.51.100.44", "203.0.113.99"},
-	}
-
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status": "success",
-		"hardening": hardening,
+		"status":    "success",
+		"hardening": h.loadHardeningPolicy(),
 	})
 }
 
 // HandleSecurityAuditLog returns live security audit logs
 func (h *APIHandler) HandleSecurityAuditLog(w http.ResponseWriter, r *http.Request) {
-	var logs []map[string]interface{}
+	logs := make([]map[string]interface{}, 0)
 	if h.DBStore != nil {
 		events := h.DBStore.GetSecurityEvents()
 		for _, e := range events {
+			user := e.Source
+			if user == "" {
+				user = "system"
+			}
+			ip := "-"
+			if idx := strings.Index(e.Payload, "from IP "); idx != -1 {
+				fields := strings.Fields(e.Payload[idx+len("from IP "):])
+				if len(fields) > 0 {
+					ip = strings.TrimRight(fields[0], ",.)")
+				}
+			}
 			logs = append(logs, map[string]interface{}{
 				"timestamp": e.CreatedAt.Format(time.RFC3339),
 				"event":     e.EventType,
-				"user":      "admin",
-				"ip":        "127.0.0.1",
+				"user":      user,
+				"ip":        ip,
 				"severity":  e.Severity,
 				"details":   e.Payload,
 			})
 		}
-	}
-	if logs == nil {
-		logs = []map[string]interface{}{}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -2852,6 +3611,13 @@ func (h *APIHandler) HandleBackupSettings(w http.ResponseWriter, r *http.Request
 			return
 		}
 		cfg := services.GetBackupConfig(domain)
+		// Redact stored secrets on GET responses
+		if cfg.S3.SecretKey != "" {
+			cfg.S3.SecretKey = "********"
+		}
+		if cfg.SFTP.Password != "" {
+			cfg.SFTP.Password = "********"
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status": "success",
 			"config": cfg,
@@ -2863,18 +3629,33 @@ func (h *APIHandler) HandleBackupSettings(w http.ResponseWriter, r *http.Request
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON: " + err.Error()})
 			return
 		}
-		if cfg.DomainName == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain_name is required"})
+		if !services.ValidDomain(cfg.DomainName) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain_name is required"})
 			return
+		}
+		// Preserve existing secrets if client sent masked placeholder
+		existing := services.GetBackupConfig(cfg.DomainName)
+		if cfg.S3.SecretKey == "********" {
+			cfg.S3.SecretKey = existing.S3.SecretKey
+		}
+		if cfg.SFTP.Password == "********" {
+			cfg.SFTP.Password = existing.SFTP.Password
 		}
 		if err := services.SaveBackupConfig(cfg); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		respCfg := cfg
+		if respCfg.S3.SecretKey != "" {
+			respCfg.S3.SecretKey = "********"
+		}
+		if respCfg.SFTP.Password != "" {
+			respCfg.SFTP.Password = "********"
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
 			"message": "Backup storage & schedule settings saved successfully!",
-			"config":  cfg,
+			"config":  respCfg,
 		})
 	}
 }
@@ -2905,80 +3686,93 @@ func (h *APIHandler) HandleBackupTestStorage(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-// HandleSetup2FA generates secret TOTP key & QR code for Google Authenticator / Authy
+// HandleSetup2FA generates a server-stored TOTP secret & otpauth URI (never sent to external QR APIs)
 func (h *APIHandler) HandleSetup2FA(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
-	ctxUser, _ := r.Context().Value(UserContextKey).(*services.JWTClaims)
-	username := "admin"
-	if ctxUser != nil && ctxUser.Username != "" {
-		username = ctxUser.Username
+	user, code, msg := h.currentUser(r)
+	if user == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
 	}
 	secret := services.GenerateTOTPSecret()
-	otpUrl := services.GenerateOTPAuthURL(username, secret)
-	qrCodeUrl := "https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=" + url.QueryEscape(otpUrl)
+	h.pending2FAMu.Lock()
+	if h.pending2FA == nil {
+		h.pending2FA = make(map[string]string)
+	}
+	h.pending2FA[user.Username] = secret
+	h.pending2FAMu.Unlock()
+
+	otpUrl := services.GenerateOTPAuthURL(user.Username, secret)
+	qrDataURI := ""
+	if pngBytes, err := qrcode.Encode(otpUrl, qrcode.Medium, 220); err == nil {
+		qrDataURI = "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":      "success",
 		"success":     true,
 		"secret":      secret,
 		"otpauth_url": otpUrl,
-		"username":    username,
+		"username":    user.Username,
 		"issuer":      "HoatzinGenz",
-		"qr_code":     qrCodeUrl,
-		"qr_code_url": qrCodeUrl,
+		"qr_code":     qrDataURI,
+		"qr_code_url": qrDataURI,
 	})
 }
 
-// HandleVerify2FA verifies 6-digit TOTP code and activates 2FA
+// HandleVerify2FA verifies 6-digit TOTP code against the server-issued pending secret and activates 2FA
 func (h *APIHandler) HandleVerify2FA(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
+	user, code, msg := h.currentUser(r)
+	if user == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+
 	var req struct {
-		Secret string `json:"secret"`
-		Code   string `json:"code"`
+		Code string `json:"code"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	if req.Code == "" {
+	if strings.TrimSpace(req.Code) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "6-digit verification code is required"})
 		return
 	}
 
-	ctxUser, _ := r.Context().Value(UserContextKey).(*services.JWTClaims)
-	username := "admin"
-	if ctxUser != nil && ctxUser.Username != "" {
-		username = ctxUser.Username
-	}
-
-	secret := req.Secret
-	if secret == "" && h.DBStore != nil {
-		user, _ := h.DBStore.GetUserByUsername(username)
-		if user != nil {
-			secret = user.TwoFactorSecret
-		}
-	}
+	h.pending2FAMu.Lock()
+	secret := h.pending2FA[user.Username]
+	h.pending2FAMu.Unlock()
 
 	if secret == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Secret key and 6-digit verification code are required"})
+		secret = user.TwoFactorSecret
+	}
+	if secret == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "No pending 2FA setup found. Start 2FA setup first."})
 		return
 	}
 
 	if services.ValidateTOTPCode(secret, req.Code) {
-		if h.DBStore != nil {
-			_ = h.DBStore.UpdateUser2FA(username, true, secret)
-			h.DBStore.RecordSecurityEvent(models.SecurityEvent{
-				EventType:  "TWO_FACTOR_ENABLED",
-				Severity:   "info",
-				Source:     "auth-guard",
-				Payload:    fmt.Sprintf("User '%s' activated Google Authenticator 2FA", username),
-				TargetPath: "/api/v1/auth/2fa/verify",
-			})
+		if err := h.DBStore.UpdateUser2FA(user.Username, true, secret); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to persist 2FA state: " + err.Error()})
+			return
 		}
+		h.pending2FAMu.Lock()
+		delete(h.pending2FA, user.Username)
+		h.pending2FAMu.Unlock()
+
+		h.DBStore.RecordSecurityEvent(models.SecurityEvent{
+			EventType:  "TWO_FACTOR_ENABLED",
+			Severity:   "info",
+			Source:     "auth-guard",
+			Payload:    fmt.Sprintf("User '%s' activated Google Authenticator 2FA from IP %s", user.Username, services.GetClientIP(r)),
+			TargetPath: "/api/v1/auth/2fa/verify",
+		})
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
 			"success": true,
@@ -2990,16 +3784,16 @@ func (h *APIHandler) HandleVerify2FA(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid 6-digit authenticator code. Check your device clock and try again."})
 }
 
-// HandleDisable2FA disables TOTP 2FA for the user
+// HandleDisable2FA disables TOTP 2FA after verifying the user's current password
 func (h *APIHandler) HandleDisable2FA(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
-	ctxUser, _ := r.Context().Value(UserContextKey).(*services.JWTClaims)
-	username := "admin"
-	if ctxUser != nil && ctxUser.Username != "" {
-		username = ctxUser.Username
+	user, code, msg := h.currentUser(r)
+	if user == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
 	}
 
 	var req struct {
@@ -3008,30 +3802,13 @@ func (h *APIHandler) HandleDisable2FA(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	if h.DBStore == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Database service unavailable"})
+	if req.Password == "" || !services.CheckPasswordHash(req.Password, user.PasswordHash) {
+		time.Sleep(250 * time.Millisecond)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Valid master password is required to disable 2FA"})
 		return
 	}
 
-	user, err := h.DBStore.GetUserByUsername(username)
-	if err != nil || user == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "User account not found"})
-		return
-	}
-
-	valid := false
-	if req.Password != "" && services.CheckPasswordHash(req.Password, user.PasswordHash) {
-		valid = true
-	} else if req.Code != "" && services.ValidateTOTPCode(user.TwoFactorSecret, req.Code) {
-		valid = true
-	}
-
-	if !valid {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Master password or valid 6-digit code required to disable 2FA"})
-		return
-	}
-
-	if err := h.DBStore.UpdateUser2FA(username, false, ""); err != nil {
+	if err := h.DBStore.UpdateUser2FA(user.Username, false, ""); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to disable 2FA: " + err.Error()})
 		return
 	}
@@ -3040,7 +3817,7 @@ func (h *APIHandler) HandleDisable2FA(w http.ResponseWriter, r *http.Request) {
 		EventType:  "TWO_FACTOR_DISABLED",
 		Severity:   "warning",
 		Source:     "auth-guard",
-		Payload:    fmt.Sprintf("User '%s' disabled Google Authenticator 2FA", username),
+		Payload:    fmt.Sprintf("User '%s' disabled Google Authenticator 2FA from IP %s", user.Username, services.GetClientIP(r)),
 		TargetPath: "/api/v1/auth/2fa/disable",
 	})
 
@@ -3051,7 +3828,7 @@ func (h *APIHandler) HandleDisable2FA(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleBanIP manages host firewall IP bans via Fail2Ban / UFW / IPTables
+// HandleBanIP manages host firewall IP bans via Fail2Ban / UFW / IPTables and updates persisted policy
 func (h *APIHandler) HandleBanIP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
@@ -3061,21 +3838,55 @@ func (h *APIHandler) HandleBanIP(w http.ResponseWriter, r *http.Request) {
 		IP     string `json:"ip"`
 		Action string `json:"action"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	if req.IP == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ip address required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
+		return
+	}
+	ip := strings.TrimSpace(req.IP)
+	if !services.IsValidIPOrCIDR(ip) {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid IP address or CIDR is required"})
 		return
 	}
 
-	if req.Action == "unban" {
-		_ = services.UnbanIPOnHost(req.IP)
-		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "IP address " + req.IP + " unbanned from host firewall"})
+	policy := h.loadHardeningPolicy()
+	if strings.EqualFold(req.Action, "unban") {
+		_ = services.UnbanIPOnHost(ip)
+		filtered := make([]string, 0, len(policy.IPBlacklist))
+		for _, item := range policy.IPBlacklist {
+			if item != ip {
+				filtered = append(filtered, item)
+			}
+		}
+		policy.IPBlacklist = filtered
+		if h.DBStore != nil {
+			if raw, err := json.Marshal(policy); err == nil {
+				_ = h.DBStore.SetSetting("security_hardening", string(raw))
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "IP address " + ip + " unbanned from host firewall"})
 		return
 	}
 
-	_ = services.BanIPOnHost(req.IP)
-	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "IP address " + req.IP + " banned on Fail2Ban / UFW / IPTables firewall"})
+	if err := services.BanIPOnHost(ip); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	exists := false
+	for _, item := range policy.IPBlacklist {
+		if item == ip {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		policy.IPBlacklist = append(policy.IPBlacklist, ip)
+		if h.DBStore != nil {
+			if raw, err := json.Marshal(policy); err == nil {
+				_ = h.DBStore.SetSetting("security_hardening", string(raw))
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "IP address " + ip + " banned on host firewall"})
 }
 
 // HandleWebsiteCLI executes WP-CLI & Laravel Artisan commands safely
@@ -3202,6 +4013,10 @@ func (h *APIHandler) HandleAutoHeal(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 
+		if !services.ValidDomain(req.DomainName) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Valid domain_name is required"})
+			return
+		}
 		var site models.Website
 		if h.DBStore != nil {
 			if s, err := h.DBStore.GetWebsiteByDomain(req.DomainName); err == nil {
@@ -3215,19 +4030,18 @@ func (h *APIHandler) HandleAutoHeal(w http.ResponseWriter, r *http.Request) {
 
 		incident := services.InspectAndAutoHealSite(h.VHostEngine, site)
 		if incident == nil {
-			incident = &services.AutoHealIncident{
-				ID:           fmt.Sprintf("INC-%d", time.Now().UnixNano()),
-				DomainName:   req.DomainName,
-				ErrorPattern: "Healthy Status (No Critical Errors)",
-				Severity:     "INFO",
-				AutoFixed:    true,
-				ActionTaken:  "Completed automated diagnostic scan. All FPM sockets & web server responses healthy.",
-				CreatedAt:    time.Now(),
-			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":   "success",
+				"clean":    true,
+				"incident": nil,
+				"message":  fmt.Sprintf("Diagnostic check passed for %s. No critical log errors found.", req.DomainName),
+			})
+			return
 		}
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":   "success",
+			"clean":    false,
 			"incident": incident,
 		})
 	}
@@ -3278,7 +4092,8 @@ func (h *APIHandler) HandleWebsitePHPConfig(w http.ResponseWriter, r *http.Reque
 	switch r.Method {
 	case http.MethodGet:
 		phpVer := r.URL.Query().Get("version")
-		cfg := services.GetPHPConfig(phpVer)
+		domain := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("domain")))
+		cfg := services.GetSitePHPConfig(domain, phpVer)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status": "success",
 			"config": cfg,
@@ -3426,12 +4241,53 @@ func (h *APIHandler) HandleAppSupervisor(w http.ResponseWriter, r *http.Request)
 	}
 
 	if r.Method == http.MethodPost {
-		var cfg models.AppSupervisorConfig
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		var req struct {
+			Action    string `json:"action"`
+			ID        string `json:"id"`
+			Domain    string `json:"domain"`
+			AppType   string `json:"app_type"`
+			Port      int    `json:"port"`
+			WorkDir   string `json:"work_dir"`
+			EntryFile string `json:"entry_file"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid request payload"})
 			return
 		}
 
+		switch strings.ToLower(strings.TrimSpace(req.Action)) {
+		case "stop":
+			if err := sup.StopApp(req.ID); err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": "Application stopped",
+			})
+			return
+
+		case "restart":
+			app, err := sup.RestartApp(req.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": "Application restarted",
+				"app":     app,
+			})
+			return
+		}
+
+		cfg := models.AppSupervisorConfig{
+			Domain:    req.Domain,
+			AppType:   req.AppType,
+			Port:      req.Port,
+			WorkDir:   req.WorkDir,
+			EntryFile: req.EntryFile,
+		}
 		res, err := sup.DeployApp(cfg)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -3440,7 +4296,7 @@ func (h *APIHandler) HandleAppSupervisor(w http.ResponseWriter, r *http.Request)
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
-			"message": "Node.js/Python App deployed with Nginx reverse proxy!",
+			"message": "Application deployed and supervised",
 			"app":     res,
 		})
 		return
@@ -3515,7 +4371,10 @@ func (h *APIHandler) HandleNotifications(w http.ResponseWriter, r *http.Request)
 		}
 
 		if req.Action == "test" {
-			notifier.SendAlert("Test Alert - HoatzinGenz Protection", "Notifications channel connected successfully!")
+			if err := notifier.SendAlert("Test Alert - HoatzinGenz Protection", "Notifications channel connected successfully!"); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]string{
 				"status":  "success",
 				"message": "Test alert dispatched to active channels!",
@@ -3523,7 +4382,10 @@ func (h *APIHandler) HandleNotifications(w http.ResponseWriter, r *http.Request)
 			return
 		}
 
-		notifier.UpdateConfig(req.Config)
+		if err := notifier.UpdateConfig(req.Config); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"status":  "success",
 			"message": "Notification settings saved!",
@@ -3615,7 +4477,13 @@ func (h *APIHandler) HandleDiagnosticTargets(w http.ResponseWriter, r *http.Requ
 
 	switch r.Method {
 	case http.MethodGet:
-		var targets []models.DiagnosticTarget
+		hostLoad := "Standby"
+		if data, err := os.ReadFile("/proc/loadavg"); err == nil {
+			if fields := strings.Fields(string(data)); len(fields) > 0 {
+				hostLoad = "Host Load " + fields[0]
+			}
+		}
+		targets := make([]models.DiagnosticTarget, 0, len(sites))
 		activeCount := 0
 		for _, s := range sites {
 			docRoot := s.DocumentRoot
@@ -3623,10 +4491,10 @@ func (h *APIHandler) HandleDiagnosticTargets(w http.ResponseWriter, r *http.Requ
 				docRoot = "/var/www/html/" + s.DomainName
 			}
 			status := "standby"
-			loadLvl := "0% (Standby - Resource Saver Active)"
+			loadLvl := "Idle (Standby)"
 			if s.DeepDiagnosticsEnabled {
 				status = "active_inspection"
-				loadLvl = "0.2% (Targeted Deep Trace Active)"
+				loadLvl = "Active (" + hostLoad + ")"
 				activeCount++
 			}
 			targets = append(targets, models.DiagnosticTarget{
@@ -3740,26 +4608,34 @@ func getDetectedServerIP() string {
 	return "127.0.0.1"
 }
 
-func generatePanelNginxConfig(domain string, forceHTTPS bool, sslProvider string) string {
-	if sslProvider == "letsencrypt" || sslProvider == "selfsigned" || sslProvider == "custom" {
-		certPath := fmt.Sprintf("/etc/letsencrypt/live/%s/fullchain.pem", domain)
-		keyPath := fmt.Sprintf("/etc/letsencrypt/live/%s/privkey.pem", domain)
-		if sslProvider == "selfsigned" {
-			certPath = "/etc/ssl/certs/ssl-cert-snakeoil.pem"
-			keyPath = "/etc/ssl/private/ssl-cert-snakeoil.key"
-		}
+func generatePanelNginxConfig(domain string, listenPort string, forceHTTPS bool, sslProvider string) string {
+	if listenPort == "" {
+		listenPort = "8080"
+	}
+	// Only write an SSL 443 server block directly if the certificate already exists on disk;
+	// for fresh Let's Encrypt issuance, write the HTTP block first so nginx -t succeeds before Certbot runs.
+	certPath := fmt.Sprintf("/etc/letsencrypt/live/%s/fullchain.pem", domain)
+	keyPath := fmt.Sprintf("/etc/letsencrypt/live/%s/privkey.pem", domain)
+	if sslProvider == "selfsigned" {
+		certPath = "/etc/ssl/certs/ssl-cert-snakeoil.pem"
+		keyPath = "/etc/ssl/private/ssl-cert-snakeoil.key"
+	}
+	_, certErr := os.Stat(certPath)
+	_, keyErr := os.Stat(keyPath)
+	hasCertFiles := (sslProvider == "letsencrypt" || sslProvider == "selfsigned" || sslProvider == "custom") && certErr == nil && keyErr == nil
 
+	if hasCertFiles {
 		httpBlock := fmt.Sprintf("server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n    return 301 https://$host$request_uri;\n}\n", domain)
 		if !forceHTTPS {
-			httpBlock = fmt.Sprintf("server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n\n    client_max_body_size 100M;\n    access_log /var/log/nginx/panel_%s_access.log;\n    error_log /var/log/nginx/panel_%s_error.log;\n\n    location / {\n        proxy_pass http://127.0.0.1:8080;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 600s;\n        proxy_send_timeout 600s;\n    }\n}\n", domain, domain, domain)
+			httpBlock = fmt.Sprintf("server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n\n    client_max_body_size 100M;\n    access_log /var/log/nginx/panel_%s_access.log;\n    error_log /var/log/nginx/panel_%s_error.log;\n\n    location / {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_buffering off;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 600s;\n        proxy_send_timeout 600s;\n    }\n}\n", domain, domain, domain, listenPort)
 		}
 
-		httpsBlock := fmt.Sprintf("server {\n    listen 443 ssl http2;\n    listen [::]:443 ssl http2;\n    server_name %s;\n\n    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n    client_max_body_size 100M;\n    access_log /var/log/nginx/panel_%s_access.log;\n    error_log /var/log/nginx/panel_%s_error.log;\n\n    location / {\n        proxy_pass http://127.0.0.1:8080;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto https;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 600s;\n        proxy_send_timeout 600s;\n    }\n}\n", domain, certPath, keyPath, domain, domain)
+		httpsBlock := fmt.Sprintf("server {\n    listen 443 ssl http2;\n    listen [::]:443 ssl http2;\n    server_name %s;\n\n    ssl_certificate %s;\n    ssl_certificate_key %s;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n    client_max_body_size 100M;\n    access_log /var/log/nginx/panel_%s_access.log;\n    error_log /var/log/nginx/panel_%s_error.log;\n\n    location / {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_buffering off;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto https;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 600s;\n        proxy_send_timeout 600s;\n    }\n}\n", domain, certPath, keyPath, domain, domain, listenPort)
 
 		return httpBlock + "\n" + httpsBlock
 	}
 
-	return fmt.Sprintf("server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n\n    client_max_body_size 100M;\n    access_log /var/log/nginx/panel_%s_access.log;\n    error_log /var/log/nginx/panel_%s_error.log;\n\n    location / {\n        proxy_pass http://127.0.0.1:8080;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 600s;\n        proxy_send_timeout 600s;\n    }\n}\n", domain, domain, domain)
+	return fmt.Sprintf("server {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n\n    client_max_body_size 100M;\n    access_log /var/log/nginx/panel_%s_access.log;\n    error_log /var/log/nginx/panel_%s_error.log;\n\n    location / {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_buffering off;\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_read_timeout 600s;\n        proxy_send_timeout 600s;\n    }\n}\n", domain, domain, domain, listenPort)
 }
 
 func (h *APIHandler) HandlePanelDomain(w http.ResponseWriter, r *http.Request) {
@@ -3878,14 +4754,14 @@ func (h *APIHandler) HandlePanelDomain(w http.ResponseWriter, r *http.Request) {
 
 		case "set_domain":
 			domain := strings.ToLower(strings.TrimSpace(req.Domain))
-			if domain == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Domain name is required"})
-				return
-			}
 			domain = strings.TrimPrefix(domain, "http://")
 			domain = strings.TrimPrefix(domain, "https://")
 			domain = strings.Split(domain, "/")[0]
 			domain = strings.Split(domain, ":")[0]
+			if !services.ValidDomain(domain) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid domain name is required (e.g. cp.yourdomain.com)"})
+				return
+			}
 
 			sslProv := req.SSLProvider
 			if sslProv == "" {
@@ -3896,20 +4772,33 @@ func (h *APIHandler) HandlePanelDomain(w http.ResponseWriter, r *http.Request) {
 				forceHTTPS = *req.ForceHTTPS
 			}
 
-			vhost := generatePanelNginxConfig(domain, forceHTTPS, sslProv)
+			vhost := generatePanelNginxConfig(domain, h.ListenPort, forceHTTPS, sslProv)
 
-			_ = os.WriteFile(availPath, []byte(vhost), 0644)
+			if err := os.WriteFile(availPath, []byte(vhost), 0644); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to write Nginx panel config (requires root + Nginx): " + err.Error()})
+				return
+			}
 			_ = os.Remove(enabledPath)
 			_ = os.Symlink(availPath, enabledPath)
-			if _, err := exec.Command("nginx", "-t").CombinedOutput(); err == nil {
-				_ = exec.Command("systemctl", "reload", "nginx").Run()
+			if out, err := exec.Command("nginx", "-t").CombinedOutput(); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Nginx config test failed: " + strings.TrimSpace(string(out))})
+				return
 			}
+			_ = exec.Command("systemctl", "reload", "nginx").Run()
 
 			if sslProv == "letsencrypt" {
 				if _, err := exec.LookPath("certbot"); err == nil {
-					go func(d string) {
-						_ = exec.Command("certbot", "--nginx", "-d", d, "--non-interactive", "--agree-tos", "--redirect").Run()
-					}(domain)
+					go func(d string, redirect bool) {
+						args := []string{"--nginx", "-d", d, "--non-interactive", "--agree-tos", "--register-unsafely-without-email"}
+						if redirect {
+							args = append(args, "--redirect")
+						}
+						if out, err := exec.Command("certbot", args...).CombinedOutput(); err != nil {
+							log.Printf("[PANEL DOMAIN] Certbot issuance failed for %s: %v (%s)", d, err, strings.TrimSpace(string(out)))
+						} else {
+							log.Printf("[PANEL DOMAIN] Let's Encrypt certificate issued for %s", d)
+						}
+					}(domain, forceHTTPS)
 				}
 			}
 

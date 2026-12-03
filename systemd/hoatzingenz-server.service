@@ -1,15 +1,23 @@
 [Unit]
 Description=HoatzinGenz Protection Server & Control Panel API Engine
-After=network.target
+After=network-online.target mariadb.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/opt/hoatzingenz-protection
-ExecStart=/opt/hoatzingenz-protection/bin/server -port 8080 -db /var/lib/hoatzingenz/controlpanel.db
+EnvironmentFile=-/etc/hoatzingenz/server.env
+ExecStart=/opt/hoatzingenz-protection/bin/server -db /var/lib/hoatzingenz/controlpanel.db -static /opt/hoatzingenz-protection/web/dist
 Restart=always
 RestartSec=5s
+TimeoutStopSec=20s
 LimitNOFILE=65535
+UMask=0027
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SyslogIdentifier=hoatzingenz-server
 
 [Install]
 WantedBy=multi-user.target

@@ -2,59 +2,84 @@ import { Website, DatabaseItem, TeamMember, ActiveSession, HardeningConfig, Secu
 
 export const API_BASE = '';
 
+function authHeaders(json = false): Record<string, string> {
+  const h: Record<string, string> = {};
+  const token = localStorage.getItem('hz_token');
+  if (token) h['Authorization'] = `Bearer ${token}`;
+  if (json) h['Content-Type'] = 'application/json';
+  return h;
+}
+
 export async function fetchWebsites(): Promise<Website[]> {
-  const res = await fetch(`${API_BASE}/api/v1/websites`);
+  const res = await fetch(`${API_BASE}/api/v1/websites`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Failed to fetch websites');
-  return res.json();
+  const payload = await res.json();
+  return Array.isArray(payload) ? payload : (payload.data || []);
 }
 
 export async function fetchDatabases(): Promise<DatabaseItem[]> {
-  const res = await fetch(`${API_BASE}/api/v1/databases`);
+  const res = await fetch(`${API_BASE}/api/v1/databases`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Failed to fetch databases');
-  return res.json();
+  const payload = await res.json();
+  return Array.isArray(payload) ? payload : (payload.data || []);
 }
 
 export async function exportAllDatabases(format: 'zip' | 'sql' = 'zip'): Promise<Blob> {
-  const token = localStorage.getItem('hz_token');
   const res = await fetch(`${API_BASE}/api/v1/databases/export-all?format=${format}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    headers: authHeaders(),
   });
   if (!res.ok) throw new Error('Failed to export all databases');
   return res.blob();
 }
 
 export async function fetchServices(): Promise<ServiceStatus[]> {
-  const res = await fetch(`${API_BASE}/api/v1/services`);
+  const res = await fetch(`${API_BASE}/api/v1/services`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Failed to fetch services');
-  return res.json();
+  const payload = await res.json();
+  return Array.isArray(payload) ? payload : (payload.data || []);
 }
 
 export async function fetchTeamMembers(): Promise<TeamMember[]> {
-  const res = await fetch(`${API_BASE}/api/v1/team/members`);
+  const res = await fetch(`${API_BASE}/api/v1/team/members`, { headers: authHeaders() });
   if (!res.ok) return [];
-  return res.json();
+  const payload = await res.json();
+  return Array.isArray(payload) ? payload : (payload.members || []);
 }
 
 export async function fetchActiveSessions(): Promise<ActiveSession[]> {
-  const res = await fetch(`${API_BASE}/api/v1/auth/sessions`);
+  const res = await fetch(`${API_BASE}/api/v1/auth/sessions`, { headers: authHeaders() });
   if (!res.ok) return [];
-  return res.json();
+  const payload = await res.json();
+  return Array.isArray(payload) ? payload : (payload.sessions || []);
 }
 
 export async function fetchHardeningConfig(): Promise<HardeningConfig | null> {
-  const res = await fetch(`${API_BASE}/api/v1/security/hardening`);
+  const res = await fetch(`${API_BASE}/api/v1/security/hardening`, { headers: authHeaders() });
   if (!res.ok) return null;
-  return res.json();
+  const payload = await res.json();
+  return payload.hardening || payload;
+}
+
+export async function saveHardeningConfig(config: any): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/security/hardening`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify(config),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to save hardening policy');
+  return data;
 }
 
 export async function fetchAuditLogs(): Promise<SecurityAuditLog[]> {
-  const res = await fetch(`${API_BASE}/api/v1/security/audit-log`);
+  const res = await fetch(`${API_BASE}/api/v1/security/audit-log`, { headers: authHeaders() });
   if (!res.ok) return [];
-  return res.json();
+  const payload = await res.json();
+  return Array.isArray(payload) ? payload : (payload.logs || []);
 }
 
 export async function fetchVHostConfig(domain: string): Promise<string> {
-  const res = await fetch(`${API_BASE}/api/v1/website/vhost?domain=${encodeURIComponent(domain)}`);
+  const res = await fetch(`${API_BASE}/api/v1/website/vhost?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Failed to fetch vhost config');
   const data = await res.json();
   return data.content || '';
@@ -63,27 +88,35 @@ export async function fetchVHostConfig(domain: string): Promise<string> {
 export async function saveVHostConfig(domain: string, content: string): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/website/vhost`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain, content }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to save vhost config');
 }
 
 export async function fetchBackups(domain: string): Promise<any[]> {
-  const res = await fetch(`${API_BASE}/api/v1/website/backups?domain=${encodeURIComponent(domain)}`);
+  const res = await fetch(`${API_BASE}/api/v1/website/backups?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
   if (!res.ok) return [];
   const data = await res.json();
   return data.backups || [];
 }
 
+export async function downloadBackupFile(filename: string): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/api/v1/website/backups?download=${encodeURIComponent(filename)}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw new Error('Failed to download backup archive');
+  return res.blob();
+}
+
 export async function createBackup(domain: string): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/website/backup`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to create backup');
   return data.backup;
 }
@@ -91,12 +124,13 @@ export async function createBackup(domain: string): Promise<any> {
 export async function deleteBackup(id: string): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/website/backup?id=${encodeURIComponent(id)}`, {
     method: 'DELETE',
+    headers: authHeaders(),
   });
   if (!res.ok) throw new Error('Failed to delete backup archive');
 }
 
 export async function fetchBackupSettings(domain: string): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/website/backup/settings?domain=${encodeURIComponent(domain)}`);
+  const res = await fetch(`${API_BASE}/api/v1/website/backup/settings?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Failed to fetch backup settings');
   const data = await res.json();
   return data.config;
@@ -105,25 +139,25 @@ export async function fetchBackupSettings(domain: string): Promise<any> {
 export async function saveBackupSettings(config: any): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/website/backup/settings`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify(config),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to save backup settings');
 }
 
 export async function testStorageConnection(config: any): Promise<void> {
   const res = await fetch(`${API_BASE}/api/v1/website/backup/test-storage`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify(config),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.message || 'Storage connection test failed');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.message || data.error || 'Storage connection test failed');
 }
 
 export async function setup2FA(): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/auth/2fa/setup`, { method: 'POST' });
+  const res = await fetch(`${API_BASE}/api/v1/auth/2fa/setup`, { method: 'POST', headers: authHeaders() });
   if (!res.ok) throw new Error('Failed to setup 2FA');
   return res.json();
 }
@@ -131,10 +165,10 @@ export async function setup2FA(): Promise<any> {
 export async function verify2FA(secret: string, code: string): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/auth/2fa/verify`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ secret, code }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Verification failed');
   return data;
 }
@@ -142,21 +176,38 @@ export async function verify2FA(secret: string, code: string): Promise<any> {
 export async function banIPAddress(ip: string, action: 'ban' | 'unban' = 'ban'): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/security/ban-ip`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ ip, action }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to update IP firewall status');
+  return data;
+}
+
+export async function fetchWebsiteSecurity(domain: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/website/security?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
+  if (!res.ok) throw new Error('Failed to fetch website security config');
+  return res.json();
+}
+
+export async function saveWebsiteSecurity(cfg: any): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/website/security`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify(cfg),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to save website security rules');
   return data;
 }
 
 export async function executeWebCLI(domain: string, tool: 'wp' | 'artisan', command: string): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/website/cli`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain, tool, command }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'CLI execution failed');
   return data;
 }
@@ -164,16 +215,16 @@ export async function executeWebCLI(domain: string, tool: 'wp' | 'artisan', comm
 export async function cloneWebsite(sourceDomain: string, targetDomain: string): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/website/clone`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ source_domain: sourceDomain, target_domain: targetDomain }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Site cloning failed');
   return data;
 }
 
 export async function fetchAutoHealIncidents(): Promise<any[]> {
-  const res = await fetch(`${API_BASE}/api/v1/diagnostics/auto-heal`);
+  const res = await fetch(`${API_BASE}/api/v1/diagnostics/auto-heal`, { headers: authHeaders() });
   if (!res.ok) return [];
   const data = await res.json();
   return data.incidents || [];
@@ -182,10 +233,10 @@ export async function fetchAutoHealIncidents(): Promise<any[]> {
 export async function triggerAutoHealScan(domain_name: string): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/diagnostics/auto-heal`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain_name }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Diagnostic scan failed');
   return data.incident;
 }
@@ -193,16 +244,18 @@ export async function triggerAutoHealScan(domain_name: string): Promise<any> {
 export async function executeTerminalCommand(domain: string, command: string): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/website/terminal`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain, command }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok && !data.output) throw new Error(data.error || 'Command failed');
   return data;
 }
 
-export async function fetchPHPConfig(version: string = '8.3'): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/website/php-config?version=${encodeURIComponent(version)}`);
+export async function fetchPHPConfig(version: string = '8.3', domain?: string): Promise<any> {
+  const q = new URLSearchParams({ version });
+  if (domain) q.set('domain', domain);
+  const res = await fetch(`${API_BASE}/api/v1/website/php-config?${q.toString()}`, { headers: authHeaders() });
   if (!res.ok) throw new Error('Failed to fetch PHP config');
   const data = await res.json();
   return data.config;
@@ -211,10 +264,10 @@ export async function fetchPHPConfig(version: string = '8.3'): Promise<any> {
 export async function savePHPConfig(domain: string, config: any): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/website/php-config`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain, config }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to save PHP config');
   return data;
 }
@@ -222,17 +275,17 @@ export async function savePHPConfig(domain: string, config: any): Promise<any> {
 export async function configureFastCGICache(domain: string, action: 'purge' | 'enable' | 'disable'): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/website/cache`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain, action }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Cache action failed');
   return data;
 }
 
 export async function fetchResourceLimits(domain: string): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/website/resource-limits?domain=${encodeURIComponent(domain)}`);
-  if (!res.ok) return { memory_max: '512M', cpu_quota: '100%', disk_quota: '10000M', used_disk_mb: 0 };
+  const res = await fetch(`${API_BASE}/api/v1/website/resource-limits?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
+  if (!res.ok) throw new Error('Failed to fetch resource limits');
   const data = await res.json();
   return data.limits;
 }
@@ -240,17 +293,16 @@ export async function fetchResourceLimits(domain: string): Promise<any> {
 export async function saveResourceLimits(domain: string, limits: any): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/website/resource-limits`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain, limits }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to update resource limits');
   return data;
 }
 
-// 5 Next-Level Enterprise Features API Methods
 export async function fetchAppSupervisor(): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/apps/supervisor`);
+  const res = await fetch(`${API_BASE}/api/v1/apps/supervisor`, { headers: authHeaders() });
   if (!res.ok) return { apps: [] };
   return res.json();
 }
@@ -258,27 +310,44 @@ export async function fetchAppSupervisor(): Promise<any> {
 export async function deployAppSupervisor(cfg: any): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/apps/supervisor`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify(cfg),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to deploy app');
+  return data;
+}
+
+export async function appSupervisorAction(action: 'stop' | 'restart', id: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/apps/supervisor`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ action, id }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Failed to ${action} app`);
   return data;
 }
 
 export async function startServerMigration(job: any): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/migration/start`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify(job),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Migration failed to start');
   return data;
 }
 
+export async function fetchMigrationJob(id: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/migration/status?id=${encodeURIComponent(id)}`, { headers: authHeaders() });
+  if (!res.ok) throw new Error('Failed to fetch migration status');
+  return res.json();
+}
+
 export async function fetchNotificationConfig(): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/notifications/config`);
+  const res = await fetch(`${API_BASE}/api/v1/notifications/config`, { headers: authHeaders() });
   if (!res.ok) return { config: {} };
   return res.json();
 }
@@ -286,16 +355,16 @@ export async function fetchNotificationConfig(): Promise<any> {
 export async function saveNotificationConfig(action: string, config: any): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/notifications/config`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ action, config }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to save notifications');
   return data;
 }
 
-export async function fetchDNSRecords(domain: string): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/dns/records?domain=${encodeURIComponent(domain)}`);
+export async function fetchDNSRecords(domain: string = ''): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/dns/records?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
   if (!res.ok) return { records: [] };
   return res.json();
 }
@@ -303,10 +372,10 @@ export async function fetchDNSRecords(domain: string): Promise<any> {
 export async function addDNSRecord(domain: string, record: any): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/dns/records`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ domain, record }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to add DNS record');
   return data;
 }
@@ -314,34 +383,30 @@ export async function addDNSRecord(domain: string, record: any): Promise<any> {
 export async function syncCloudflareDNS(domain: string, cloudflare: any): Promise<any> {
   const res = await fetch(`${API_BASE}/api/v1/dns/cloudflare-sync`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders(true),
     body: JSON.stringify({ action: 'cloudflare_sync', domain, cloudflare }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Cloudflare sync failed');
   return data;
 }
 
 export async function fetchSystemSparklines(): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/monitoring/health`);
+  const res = await fetch(`${API_BASE}/api/v1/monitoring/health`, { headers: authHeaders() });
   if (!res.ok) return { sparklines: [] };
   return res.json();
 }
 
 export async function fetchDomainBandwidth(domain: string): Promise<any> {
-  const res = await fetch(`${API_BASE}/api/v1/monitoring/bandwidth?domain=${encodeURIComponent(domain)}`);
-  if (!res.ok) return { bandwidth: { human_size: '0 MB', request_count: 0 } };
+  const res = await fetch(`${API_BASE}/api/v1/monitoring/bandwidth?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
+  if (!res.ok) throw new Error('Failed to fetch domain bandwidth');
   return res.json();
 }
 
 export async function changeDatabasePassword(name: string, password: string, username?: string): Promise<any> {
-  const token = localStorage.getItem('hz_token');
   const res = await fetch(`${API_BASE}/api/v1/database/change-password`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
+    headers: authHeaders(true),
     body: JSON.stringify({ name, password, username }),
   });
   if (!res.ok) {

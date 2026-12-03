@@ -10,6 +10,9 @@ import (
 )
 
 func ExecuteWPCLI(domain string, cliCmd string) (string, error) {
+	if !ValidDomain(domain) {
+		return "", fmt.Errorf("invalid domain name")
+	}
 	docRoot := SiteRootDir(domain)
 	if _, err := os.Stat(docRoot); os.IsNotExist(err) {
 		localFallback := filepath.Join("./data/sites", domain)
@@ -49,6 +52,9 @@ func ExecuteWPCLI(domain string, cliCmd string) (string, error) {
 }
 
 func ExecuteArtisan(domain string, artisanCmd string) (string, error) {
+	if !ValidDomain(domain) {
+		return "", fmt.Errorf("invalid domain name")
+	}
 	docRoot := SiteRootDir(domain)
 	if _, err := os.Stat(docRoot); os.IsNotExist(err) {
 		localFallback := filepath.Join("./data/sites", domain)

@@ -1,24 +1,27 @@
-# Go Binaries and Compiled Executables
-server
-server_bin
-agent
-agent_bin
-diagnostic-agent/bin/
+# Go Binaries and Compiled Executables (anchored to repo root)
+/server
+/server_bin
+/agent
+/agent_bin
+/bin/
+/diagnostic-agent/bin/
+/diagnostic-agent/diagnostic-agent
 *.exe
-*.exe shadow
+*.exe~
 *.out
 *.app
 *.dll
 *.so
 *.dylib
 
-# SQLite & Local Telemetry Data
-data/*.db
-data/*.db-journal
-data/*.db-wal
-data/*.db-shm
-spool/
-quarantine/
+# SQLite & Local Runtime Data / Secrets
+/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+/spool/
+/quarantine/
 
 # Node.js & React Frontend (web/)
 node_modules/
@@ -32,12 +35,18 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
+# PHP Composer
+diagnostic-sdk/vendor/
+
 # Environment & Secret Files
 .env
 .env.local
 .env.development.local
 .env.test.local
 .env.production.local
+
+# Documentation (keep HETZNER_VPS_HOSTING.md, ignore generated)
+*.md
 
 # Operating System Files
 .DS_Store
@@ -47,6 +56,7 @@ pnpm-debug.log*
 .Trashes
 ehthumbs.db
 Thumbs.db
+*Zone.Identifier*
 
 # IDE & Editor Configurations
 .vscode/
@@ -55,6 +65,3 @@ Thumbs.db
 *.swo
 *~
 *.bak
-bin/
-diagnostic-agent/diagnostic-agent
-*Zone.Identifier*

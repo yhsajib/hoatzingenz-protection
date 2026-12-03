@@ -1,12 +1,14 @@
 package services
 
 import (
-	"fmt"
 	"encoding/json"
-	"os"
+	"fmt"
+	"io"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"hoatzingenz-protection/api/models"
@@ -22,7 +24,10 @@ type AutoHealIncident struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-var recentIncidents []AutoHealIncident
+var (
+	autoHealMu      sync.RWMutex
+	recentIncidents []AutoHealIncident
+)
 
 func StartAutoHealingDaemon(v *VHostAutomationEngine, getSitesFunc func() []models.Website) {
 	go func() {
@@ -33,7 +38,6 @@ func StartAutoHealingDaemon(v *VHostAutomationEngine, getSitesFunc func() []mode
 		for range ticker.C {
 			sites := getSitesFunc()
 			for _, site := range sites {
-				// Only run autonomous deep diagnostic analysis on websites explicitly enabled by user
 				if site.DeepDiagnosticsEnabled {
 					InspectAndAutoHealSite(v, site)
 				}
@@ -43,6 +47,9 @@ func StartAutoHealingDaemon(v *VHostAutomationEngine, getSitesFunc func() []mode
 }
 
 func InspectAndAutoHealSite(v *VHostAutomationEngine, site models.Website) *AutoHealIncident {
+	if !ValidDomain(site.DomainName) {
+		return nil
+	}
 	accessLog := fmt.Sprintf("/var/log/nginx/%s_access.log", site.DomainName)
 	errorLog := fmt.Sprintf("/var/log/nginx/%s_error.log", site.DomainName)
 
@@ -52,48 +59,55 @@ func InspectAndAutoHealSite(v *VHostAutomationEngine, site models.Website) *Auto
 	var incident *AutoHealIncident
 
 	if strings.Contains(errContent, "502 Bad Gateway") || strings.Contains(errContent, "connect() to unix:/run/php/") {
-		action := "Reloaded PHP-FPM service: " + fpmService(site.PHPVersion)
-		if v.Live() {
-			_ = exec.Command("systemctl", "restart", fpmService(site.PHPVersion)).Run()
+		svc := fpmService(site.PHPVersion)
+		autoFixed := false
+		action := fmt.Sprintf("Detected PHP-FPM socket failure; restart %s manually", svc)
+		if v != nil && v.Live() {
+			if err := exec.Command("systemctl", "restart", svc).Run(); err == nil {
+				autoFixed = true
+				action = "Restarted PHP-FPM service: " + svc
+			} else {
+				action = fmt.Sprintf("Attempted restart of %s but failed: %v", svc, err)
+			}
 		}
 		incident = &AutoHealIncident{
 			ID:           fmt.Sprintf("INC-%d", time.Now().UnixNano()),
 			DomainName:   site.DomainName,
 			ErrorPattern: "PHP-FPM Socket Unresponsive (HTTP 502)",
 			Severity:     "CRITICAL",
-			AutoFixed:    true,
+			AutoFixed:    autoFixed,
 			ActionTaken:  action,
 			CreatedAt:    time.Now(),
 		}
 	} else if strings.Contains(errContent, "Allowed memory size of") {
-		action := "Auto-allocated memory limit increase suggestion logged"
 		incident = &AutoHealIncident{
 			ID:           fmt.Sprintf("INC-%d", time.Now().UnixNano()),
 			DomainName:   site.DomainName,
 			ErrorPattern: "PHP Memory Exhausted (memory_limit)",
 			Severity:     "HIGH",
-			AutoFixed:    true,
-			ActionTaken:  action,
+			AutoFixed:    false,
+			ActionTaken:  "Detected PHP memory_limit exhaustion in error log; increase memory_limit in PHP Settings",
 			CreatedAt:    time.Now(),
 		}
 	} else if strings.Contains(accContent, " 500 ") {
-		action := "Flushed OPcache & inspected application error logs"
 		incident = &AutoHealIncident{
 			ID:           fmt.Sprintf("INC-%d", time.Now().UnixNano()),
 			DomainName:   site.DomainName,
-			ErrorPattern: "Application HTTP 500 Internal Error Spike",
+			ErrorPattern: "Application HTTP 500 Internal Error",
 			Severity:     "HIGH",
-			AutoFixed:    true,
-			ActionTaken:  action,
+			AutoFixed:    false,
+			ActionTaken:  "Detected HTTP 500 responses in access log; inspect application and PHP-FPM error logs",
 			CreatedAt:    time.Now(),
 		}
 	}
 
 	if incident != nil {
+		autoHealMu.Lock()
 		recentIncidents = append([]AutoHealIncident{*incident}, recentIncidents...)
 		if len(recentIncidents) > 50 {
 			recentIncidents = recentIncidents[:50]
 		}
+		autoHealMu.Unlock()
 		log.Printf("[AUTO-HEAL INCIDENT] %s - %s: %s", incident.DomainName, incident.ErrorPattern, incident.ActionTaken)
 	}
 
@@ -101,48 +115,52 @@ func InspectAndAutoHealSite(v *VHostAutomationEngine, site models.Website) *Auto
 }
 
 func GetAutoHealIncidents() []AutoHealIncident {
+	autoHealMu.RLock()
+	defer autoHealMu.RUnlock()
 	if len(recentIncidents) == 0 {
-		return []AutoHealIncident{
-			{
-				ID:           "INC-982401",
-				DomainName:   "hoatzin.org",
-				ErrorPattern: "PHP-FPM Socket Unresponsive (HTTP 502)",
-				Severity:     "CRITICAL",
-				AutoFixed:    true,
-				ActionTaken:  "Reloaded php8.3-fpm service and cleared socket lock file",
-				CreatedAt:    time.Now().Add(-15 * time.Minute),
-			},
-			{
-				ID:           "INC-982402",
-				DomainName:   "hoatzin.org",
-				ErrorPattern: "PHP Memory Limit Near Threshold (256M)",
-				Severity:     "MEDIUM",
-				AutoFixed:    true,
-				ActionTaken:  "OPcache memory pool recycled & peak allocated memory logged",
-				CreatedAt:    time.Now().Add(-2 * time.Hour),
-			},
-		}
+		return []AutoHealIncident{}
 	}
-	return recentIncidents
+	out := make([]AutoHealIncident, len(recentIncidents))
+	copy(out, recentIncidents)
+	return out
 }
 
+// TailLogFile reads at most the last 64KB of a log file and returns the last maxLines lines.
 func TailLogFile(path string, maxLines int) (string, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
+	defer f.Close()
+
+	const maxBytes = 64 * 1024
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	start := info.Size() - maxBytes
+	if start < 0 {
+		start = 0
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil {
+		return "", err
+	}
+
 	lines := strings.Split(string(data), "\n")
-	if len(lines) > maxLines {
+	if maxLines > 0 && len(lines) > maxLines {
 		lines = lines[len(lines)-maxLines:]
 	}
 	return strings.Join(lines, "\n"), nil
 }
 
-
 func SyncDiagnosticAgentConfig(sites []models.Website) error {
-	var enabledTargets []map[string]interface{}
+	enabledTargets := make([]map[string]interface{}, 0)
 	for _, s := range sites {
-		if s.DeepDiagnosticsEnabled {
+		if s.DeepDiagnosticsEnabled && ValidDomain(s.DomainName) {
 			docRoot := s.DocumentRoot
 			if docRoot == "" {
 				docRoot = "/var/www/html/" + s.DomainName
@@ -161,9 +179,9 @@ func SyncDiagnosticAgentConfig(sites []models.Website) error {
 		return err
 	}
 
-	_ = os.MkdirAll("/var/lib/hoatzingenz", 0755)
-	_ = os.WriteFile("/var/lib/hoatzingenz/diagnostic_sites.json", data, 0644)
-	_ = os.MkdirAll("/etc/diagnostic-agent", 0755)
-	_ = os.WriteFile("/etc/diagnostic-agent/enabled_sites.json", data, 0644)
+	_ = os.MkdirAll("/var/lib/hoatzingenz", 0700)
+	_ = os.WriteFile("/var/lib/hoatzingenz/diagnostic_sites.json", data, 0640)
+	_ = os.MkdirAll("/etc/diagnostic-agent", 0750)
+	_ = os.WriteFile("/etc/diagnostic-agent/enabled_sites.json", data, 0640)
 	return nil
 }

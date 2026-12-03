@@ -65,10 +65,8 @@ func ResolveClientMAC(clientIP string, userAgent string, headerMAC string) strin
 		}
 	}
 
-	// 4. Deterministic Locally-Administered Unicast MAC (02:xx:xx:xx:xx:xx)
-	hash := sha256.Sum256([]byte(cleanIP + "::" + userAgent))
-	b0 := (hash[0] | 0x02) & 0xFE
-	return fmt.Sprintf("%02X:%02X:%02X:%02X:%02X:%02X", b0, hash[1], hash[2], hash[3], hash[4], hash[5])
+	// 4. Remote L3 clients do not expose Layer-2 MAC addresses across routers
+	return "Unavailable (Remote L3)"
 }
 
 // ParseDeviceInfo extracts human-readable device and browser name from User-Agent

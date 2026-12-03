@@ -5,7 +5,8 @@
     "license": "MIT",
     "autoload": {
         "psr-4": {
-            "Hoatzingenz\\Diagnostic\\": "src/"
+            "Hoatzingenz\\Diagnostic\\": "src/",
+            "Hoatzingenz\\Diagnostic\\Adapters\\": "adapters/"
         }
     },
     "autoload-dev": {
@@ -14,12 +15,11 @@
         }
     },
     "require": {
-        "php": ">=7.4",
-        "ext-json": "*",
-        "ext-curl": "*"
+        "php": ">=8.0",
+        "ext-json": "*"
     },
     "require-dev": {
-        "phpunit/phpunit": "^9.5 || ^10.0"
+        "phpunit/phpunit": "^10.0"
     },
     "minimum-stability": "stable",
     "prefer-stable": true

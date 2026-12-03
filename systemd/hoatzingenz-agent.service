@@ -1,15 +1,24 @@
 [Unit]
 Description=HoatzinGenz Security & Diagnostic Protection Agent
-After=network.target
+After=network-online.target hoatzingenz-server.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/opt/diagnostic-agent
+EnvironmentFile=-/etc/hoatzingenz/agent.env
 ExecStart=/opt/diagnostic-agent/bin/diagnostic-agent -config /etc/diagnostic-agent/config.yaml
 Restart=always
 RestartSec=5s
+TimeoutStopSec=15s
 LimitNOFILE=65535
+UMask=0027
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+SyslogIdentifier=hoatzingenz-agent
 
 [Install]
 WantedBy=multi-user.target

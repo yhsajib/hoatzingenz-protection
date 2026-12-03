@@ -112,7 +112,7 @@ export const PanelDomainTab: React.FC<PanelDomainTabProps> = ({
       setDnsCheckResult(null);
       const res = await fetch(`${apiBase}/api/v1/system/panel-domain`, {
         method: 'POST',
-        headers: getHeaders(),
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'verify_dns',
           domain: domainToCheck,
@@ -148,7 +148,7 @@ export const PanelDomainTab: React.FC<PanelDomainTabProps> = ({
       setSaving(true);
       const res = await fetch(`${apiBase}/api/v1/system/panel-domain`, {
         method: 'POST',
-        headers: getHeaders(),
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'set_domain',
           domain: cleanDomain,
@@ -179,7 +179,7 @@ export const PanelDomainTab: React.FC<PanelDomainTabProps> = ({
       setSaving(true);
       const res = await fetch(`${apiBase}/api/v1/system/panel-domain`, {
         method: 'POST',
-        headers: getHeaders(),
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'remove_domain' }),
       });
       const data = await res.json();
@@ -198,7 +198,7 @@ export const PanelDomainTab: React.FC<PanelDomainTabProps> = ({
     }
   };
 
-  const serverIp = config?.server_ip || '10.255.255.254';
+  const serverIp = config?.server_ip || 'Detecting...';
   const isConfigured = Boolean(config?.configured && config?.domain);
 
   return (

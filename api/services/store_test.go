@@ -49,6 +49,8 @@ func TestJWTAuth(t *testing.T) {
 }
 
 func TestDBStore(t *testing.T) {
+	t.Setenv("HZ_ADMIN_PASSWORD", "TestMasterPass#2026!")
+	t.Setenv("HZ_AGENT_API_KEY", "hz_ak_test_key_for_unit_test_001")
 	dbPath := "./test_controlpanel.db"
 	defer os.Remove(dbPath)
 
@@ -58,13 +60,16 @@ func TestDBStore(t *testing.T) {
 	}
 	defer store.Close()
 
-	// Test default admin user seed
+	// Test initial admin user seed from HZ_ADMIN_PASSWORD
 	user, err := store.GetUserByUsername("admin")
 	if err != nil {
 		t.Fatalf("Default admin user not found: %v", err)
 	}
-	if !CheckPasswordHash("admin123", user.PasswordHash) {
+	if !CheckPasswordHash("TestMasterPass#2026!", user.PasswordHash) {
 		t.Errorf("Admin password hash mismatch")
+	}
+	if CheckPasswordHash("admin123", user.PasswordHash) {
+		t.Errorf("Weak default password admin123 must NOT be accepted")
 	}
 
 	// Test Website CRUD

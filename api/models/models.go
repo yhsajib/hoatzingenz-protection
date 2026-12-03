@@ -80,6 +80,12 @@ type Website struct {
 	DBUser              string             `json:"db_user,omitempty"`
 	DBPass              string             `json:"db_pass,omitempty"`
 	DBHost              string             `json:"db_host,omitempty"`
+	DBPort              int                `json:"db_port,omitempty"`
+	DBEngine            string             `json:"db_engine,omitempty"`     // mysql, mariadb, pgsql, postgresql, sqlite, none
+	DBMode              string             `json:"db_mode,omitempty"`       // new, existing, none
+	DBUserMode          string             `json:"db_user_mode,omitempty"`  // new, existing
+	DBUserHost          string             `json:"db_user_host,omitempty"`  // localhost, 127.0.0.1, %
+	DBPrivileges        string             `json:"db_privileges,omitempty"` // ALL PRIVILEGES, APP_STANDARD, READ_WRITE, READ_ONLY, or custom
 	AppKey              string             `json:"app_key,omitempty"`
 	NodeVersion         string             `json:"node_version,omitempty"`
 	PythonVersion       string             `json:"python_version,omitempty"`
@@ -117,31 +123,50 @@ type Mailbox struct {
 
 // ServerDatabase supports MySQL, MariaDB, PostgreSQL, MongoDB, Redis, and SQLite
 type ServerDatabase struct {
-	ID            int64     `json:"id"`
-	TeamID        int64     `json:"team_id"`
-	Name          string    `json:"name"`
-	Engine        string    `json:"engine"` // mysql, mariadb, postgresql, mongodb, redis, sqlite
-	Host          string    `json:"host"`   // 127.0.0.1 or remote IP
-	Port          int       `json:"port"`   // 3306, 5432, 27017, 6379
-	Charset       string    `json:"charset"`
-	Collate       string    `json:"collate"`
-	Username      string    `json:"username"`
-	Password      string    `json:"password,omitempty"`
-	ConnectionURI string    `json:"connection_uri"`
-	SizeMB        float64   `json:"size_mb"`
-	Status        string    `json:"status"` // active, maintenance
-	CreatedAt     time.Time `json:"created_at"`
+	ID            int64           `json:"id"`
+	TeamID        int64           `json:"team_id"`
+	Name          string          `json:"name"`
+	Engine        string          `json:"engine"` // mysql, mariadb, postgresql, mongodb, redis, sqlite
+	Host          string          `json:"host"`   // 127.0.0.1 or remote IP
+	Port          int             `json:"port"`   // 3306, 5432, 27017, 6379
+	Charset       string          `json:"charset"`
+	Collate       string          `json:"collate"`
+	Username      string          `json:"username"`
+	Password      string          `json:"password,omitempty"`
+	UserMode      string          `json:"user_mode,omitempty"`  // new, existing, none
+	UserHost      string          `json:"user_host,omitempty"`  // localhost, 127.0.0.1, %
+	Privileges    string          `json:"privileges,omitempty"` // ALL PRIVILEGES, READ_WRITE, READ_ONLY, or custom comma list
+	ConnectionURI string          `json:"connection_uri"`
+	SizeMB        float64         `json:"size_mb"`
+	Status        string          `json:"status"` // active, maintenance
+	AssignedUsers []DatabaseGrant `json:"assigned_users,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
 }
 
-// DatabaseUser represents a database user for MySQL/PostgreSQL/MongoDB
+// DatabaseGrant maps a database user to a specific database with privileges
+type DatabaseGrant struct {
+	ID           int64     `json:"id"`
+	DatabaseName string    `json:"database_name"`
+	Username     string    `json:"username"`
+	Engine       string    `json:"engine"`
+	Host         string    `json:"host"`
+	Privileges   string    `json:"privileges"` // ALL PRIVILEGES, SELECT,INSERT,UPDATE,DELETE, etc.
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// DatabaseUser represents a standalone database user for MySQL/MariaDB/PostgreSQL
 type DatabaseUser struct {
-	ID         int64     `json:"id"`
-	DatabaseID int64     `json:"database_id"`
-	Username   string    `json:"username"`
-	Engine     string    `json:"engine"`
-	Host       string    `json:"host"`
-	Privileges string    `json:"privileges"` // ALL, READ_WRITE, READ_ONLY
-	CreatedAt  time.Time `json:"created_at"`
+	ID         int64           `json:"id"`
+	TeamID     int64           `json:"team_id,omitempty"`
+	DatabaseID int64           `json:"database_id,omitempty"`
+	Username   string          `json:"username"`
+	Password   string          `json:"password,omitempty"`
+	Engine     string          `json:"engine"` // mysql, mariadb, postgresql
+	Host       string          `json:"host"`   // localhost, 127.0.0.1, %
+	Privileges string          `json:"privileges,omitempty"`
+	Status     string          `json:"status"`
+	Grants     []DatabaseGrant `json:"grants"`
+	CreatedAt  time.Time       `json:"created_at"`
 }
 
 // FTPAccount represents an FTP/SFTP account per website

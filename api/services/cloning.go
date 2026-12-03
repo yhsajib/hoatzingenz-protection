@@ -39,11 +39,15 @@ func (v *VHostAutomationEngine) CloneWebsite(srcSite models.Website, targetDomai
 		log.Printf("[CLONE WARN] Copy files warning: %v", err)
 	}
 
+	nextPort := 0
+	if srcSite.AppPort > 0 {
+		nextPort = srcSite.AppPort + 1
+	}
 	targetSite := models.Website{
 		DomainName:   targetDomain,
 		PHPVersion:   srcSite.PHPVersion,
 		SiteType:     srcSite.SiteType,
-		AppPort:      srcSite.AppPort + 1,
+		AppPort:      nextPort,
 		SSLEnabled:   false,
 		ForceHTTPS:   false,
 		Status:       "active",
@@ -81,6 +85,8 @@ func (v *VHostAutomationEngine) CloneWebsite(srcSite models.Website, targetDomai
 
 	// 3. Update configuration files (wp-config.php or .env) in target directory
 	if targetSite.SiteType == "wordpress" {
+		// Remove copied production wp-config.php so WriteWPConfig writes fresh clone DB credentials
+		_ = os.Remove(filepath.Join(targetRoot, "wp-config.php"))
 		_ = WriteWPConfig(targetRoot, targetSite)
 	} else if targetSite.SiteType == "laravel" {
 		envPath := filepath.Join(targetRoot, ".env")

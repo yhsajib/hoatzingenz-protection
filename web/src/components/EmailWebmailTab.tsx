@@ -128,15 +128,18 @@ export const EmailWebmailTab: React.FC<EmailWebmailTabProps> = ({
     try {
       const res = await fetch(`${apiBase}/api/v1/email`, {
         method: 'POST',
-        headers: getHeaders(),
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'delete_mailbox', mailbox_id: mb.id }),
       });
       if (res.ok) {
         onRefresh();
         showToast(`Mailbox ${mb.address} deleted`);
+      } else {
+        const d = await res.json().catch(() => ({}));
+        showToast(d.error || 'Failed to delete mailbox');
       }
     } catch {
-      alert('Error deleting mailbox');
+      showToast('Error deleting mailbox');
     }
   };
 
@@ -145,17 +148,22 @@ export const EmailWebmailTab: React.FC<EmailWebmailTabProps> = ({
     try {
       const res = await fetch(`${apiBase}/api/v1/email`, {
         method: 'POST',
-        headers: getHeaders(),
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'delete_domain', domain_id: d.id }),
       });
       if (res.ok) {
         onRefresh();
         showToast(`Mail domain ${d.name} deleted`);
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        showToast(errData.error || 'Failed to delete domain');
       }
     } catch {
-      alert('Error deleting domain');
+      showToast('Error deleting domain');
     }
   };
+
+  const mailStackReady = mailServices.postfix === 'active' && mailServices.dovecot === 'active';
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -168,11 +176,15 @@ export const EmailWebmailTab: React.FC<EmailWebmailTabProps> = ({
           <div>
             <div className="flex items-center gap-3 flex-wrap">
               <h2 className="text-2xl font-extrabold text-white tracking-tight">
-                Email & Roundcube Webmail Suite
+                Email & Webmail Suite
               </h2>
-              <span className="bg-emerald-500/10 text-emerald-400 text-xs font-mono font-bold px-3 py-1 rounded-full border border-emerald-500/30 flex items-center gap-1.5 shadow-sm">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
-                POSTFIX & DOVECOT READY
+              <span className={`text-xs font-mono font-bold px-3 py-1 rounded-full border flex items-center gap-1.5 shadow-sm ${
+                mailStackReady
+                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                  : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+              }`}>
+                <span className={`w-2 h-2 rounded-full ${mailStackReady ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`}></span>
+                {mailStackReady ? 'POSTFIX & DOVECOT ONLINE' : 'MAIL STACK NOT RUNNING'}
               </span>
             </div>
             <p className="text-sm text-slate-400 mt-1">
@@ -260,21 +272,23 @@ export const EmailWebmailTab: React.FC<EmailWebmailTabProps> = ({
           </div>
           <div className="flex items-center justify-between">
             <div className="space-y-0.5">
-              <p className="text-xs font-mono text-slate-300 truncate max-w-[130px]">{webmailUrl.replace('https://', '')}</p>
-              <span className="text-[10px] text-emerald-400 font-semibold flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                Active Instance
+              <p className="text-xs font-mono text-slate-300 truncate max-w-[130px]">{webmailUrl ? webmailUrl.replace(/^https?:\/\//, '') : 'Not configured'}</p>
+              <span className={`text-[10px] font-semibold flex items-center gap-1 ${webmailUrl ? 'text-emerald-400' : 'text-slate-500'}`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${webmailUrl ? 'bg-emerald-400' : 'bg-slate-600'}`}></span>
+                {webmailUrl ? 'Configured' : 'Add mail domain first'}
               </span>
             </div>
-            <a
-              href={webmailUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="px-3 py-1.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-xs rounded-xl shadow-md shadow-purple-500/20 transition-all flex items-center gap-1.5 cursor-pointer"
-            >
-              <span>Launch</span>
-              <ExternalLink className="w-3 h-3" />
-            </a>
+            {webmailUrl && (
+              <a
+                href={webmailUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="px-3 py-1.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold text-xs rounded-xl shadow-md shadow-purple-500/20 transition-all flex items-center gap-1.5 cursor-pointer"
+              >
+                <span>Launch</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
           </div>
           <p className="text-[11px] text-slate-400">Direct single-click webmail access</p>
         </div>
@@ -619,9 +633,8 @@ export const EmailWebmailTab: React.FC<EmailWebmailTabProps> = ({
                             <h4 className="font-bold text-sm text-white tracking-tight group-hover:text-cyan-400 transition-colors font-mono">
                               {d.name}
                             </h4>
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                              <Check className="w-3 h-3" />
-                              VERIFIED
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30 uppercase">
+                              {d.status || 'configured'}
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-400 font-mono mt-0.5">mail.{d.name} • Hostmaster</p>
@@ -631,17 +644,8 @@ export const EmailWebmailTab: React.FC<EmailWebmailTabProps> = ({
 
                     <td className="py-4 px-4">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-                          <Check className="w-2.5 h-2.5" />
-                          SPF: PASS
-                        </span>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
-                          <Check className="w-2.5 h-2.5" />
-                          DKIM: 2048-BIT
-                        </span>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-purple-500/10 text-purple-300 border border-purple-500/20">
-                          <Check className="w-2.5 h-2.5" />
-                          DMARC: ACTIVE
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-800 text-slate-300 border border-slate-700">
+                          MX / SPF / DMARC
                         </span>
                       </div>
                     </td>
@@ -887,14 +891,14 @@ export const EmailWebmailTab: React.FC<EmailWebmailTabProps> = ({
                     <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-bold text-[10px]">TXT</span>
                     <span className="text-slate-400 text-[11px]">Host: <strong className="text-white">default._domainkey.{selectedDnsDomain}</strong></span>
                   </div>
-                  <p className="text-slate-300 text-[11px] truncate">v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC...</p>
+                  <p className="text-slate-300 text-[11px] truncate">Generate on VPS via: opendkim-genkey -s default -d {selectedDnsDomain}</p>
                 </div>
                 <button
-                  onClick={() => copyToClipboard('v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC...', 'dkim')}
+                  onClick={() => copyToClipboard(`opendkim-genkey -s default -d ${selectedDnsDomain}`, 'dkim')}
                   className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-sans font-semibold flex items-center gap-1.5 shrink-0 transition-all border border-slate-700 cursor-pointer"
                 >
                   {copiedDnsKey === 'dkim' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-slate-400" />}
-                  <span>{copiedDnsKey === 'dkim' ? 'Copied!' : 'Copy'}</span>
+                  <span>{copiedDnsKey === 'dkim' ? 'Copied!' : 'Copy Cmd'}</span>
                 </button>
               </div>
             </div>

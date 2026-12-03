@@ -1,10 +1,9 @@
 <?php
 /**
- * Plugin Name: Hoatzingenz Protection & Root Cause Agent
- * Plugin URI: https://hoatzingenz-protection.io
- * Description: Production-grade website incident root-cause diagnosis and security protection platform for WordPress.
- * Version: 1.1.0
- * Author: Hoatzingenz Security Team
+ * Plugin Name: HoatzinGenz Protection & Root Cause Agent
+ * Description: Production website incident root-cause diagnostics and upload security protection for WordPress.
+ * Version: 2.0.0
+ * Author: HoatzinGenz Security Team
  * License: MIT
  */
 
@@ -12,33 +11,56 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-require_once __DIR__ . '/../diagnostic-sdk/src/Security/SecretRedactor.php';
-require_once __DIR__ . '/../diagnostic-sdk/src/Security/FIMScanner.php';
-require_once __DIR__ . '/../diagnostic-sdk/src/Storage/LocalSpool.php';
-require_once __DIR__ . '/../diagnostic-sdk/src/Core/RingBuffer.php';
-require_once __DIR__ . '/../diagnostic-sdk/src/Core/Tracker.php';
-require_once __DIR__ . '/../diagnostic-sdk/src/Errors/ErrorHandler.php';
-require_once __DIR__ . '/../diagnostic-sdk/src/Core/DiagnosticSDK.php';
-require_once __DIR__ . '/../diagnostic-sdk/adapters/WordPress/WordPressAdapter.php';
+function hoatzingenz_locate_sdk_base(): ?string {
+    $candidates = [
+        __DIR__ . '/diagnostic-sdk',
+        __DIR__ . '/../diagnostic-sdk',
+        '/opt/hoatzingenz-protection/diagnostic-sdk',
+    ];
+    foreach ($candidates as $dir) {
+        if (is_file($dir . '/src/Core/DiagnosticSDK.php')) {
+            return $dir;
+        }
+    }
+    return null;
+}
 
-use Hoatzingenz\Diagnostic\Core\DiagnosticSDK;
-use Hoatzingenz\Diagnostic\Adapters\WordPress\WordPressAdapter;
+function hoatzingenz_init_protection(): void {
+    $sdkBase = hoatzingenz_locate_sdk_base();
+    if ($sdkBase === null) {
+        return; // Fail-open: never crash WordPress if SDK is not installed
+    }
 
-function hoatzingenz_init_protection() {
-    $projectKey = get_option('hoatzingenz_project_key', 'wp_default_key');
-    $uploadDir = wp_upload_dir();
+    require_once $sdkBase . '/src/Security/SecretRedactor.php';
+    require_once $sdkBase . '/src/Security/FIMScanner.php';
+    require_once $sdkBase . '/src/Storage/LocalSpool.php';
+    require_once $sdkBase . '/src/Core/RingBuffer.php';
+    require_once $sdkBase . '/src/Core/Tracker.php';
+    require_once $sdkBase . '/src/Errors/ErrorHandler.php';
+    require_once $sdkBase . '/src/Core/DiagnosticSDK.php';
+    require_once $sdkBase . '/adapters/WordPress/WordPressAdapter.php';
 
-    $sdk = DiagnosticSDK::init([
+    $projectKey = defined('HOATZINGENZ_PROJECT_KEY')
+        ? HOATZINGENZ_PROJECT_KEY
+        : (string) get_option('hoatzingenz_project_key', '');
+
+    // Store spool & quarantine outside public wp-content/uploads so telemetry is never web-accessible
+    $siteHash = substr(hash('sha256', (string) ABSPATH), 0, 12);
+    $privateBase = rtrim(sys_get_temp_dir(), '/') . '/hoatzingenz_' . $siteHash;
+
+    $sdk = \Hoatzingenz\Diagnostic\Core\DiagnosticSDK::init([
         'project_key' => $projectKey,
         'environment' => defined('WP_ENVIRONMENT_TYPE') ? WP_ENVIRONMENT_TYPE : 'production',
-        'spool_path' => WP_CONTENT_DIR . '/uploads/hoatzingenz_spool',
+        'spool_path' => $privateBase . '/spool',
         'security' => [
             'fim_enabled' => true,
-            'quarantine_dir' => WP_CONTENT_DIR . '/uploads/hoatzingenz_quarantine',
-        ]
+            'quarantine_dir' => $privateBase . '/quarantine',
+        ],
     ]);
 
-    new WordPressAdapter($sdk);
+    if ($sdk !== null) {
+        new \Hoatzingenz\Diagnostic\Adapters\WordPress\WordPressAdapter($sdk);
+    }
 }
 
 add_action('plugins_loaded', 'hoatzingenz_init_protection');

@@ -18,13 +18,14 @@ import (
 
 type DBStore struct {
 	db        *sql.DB
+	dbDir     string
 	mu        sync.RWMutex
 	diagSites map[string]bool
 }
 
 func NewDBStore(dbPath string) (*DBStore, error) {
 	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create db directory: %w", err)
 	}
 
@@ -38,7 +39,7 @@ func NewDBStore(dbPath string) (*DBStore, error) {
 		log.Printf("[WARN] Failed to set WAL pragma: %v", err)
 	}
 
-	store := &DBStore{db: db, diagSites: make(map[string]bool)}
+	store := &DBStore{db: db, dbDir: dir, diagSites: make(map[string]bool)}
 	if err := store.initTables(); err != nil {
 		return nil, fmt.Errorf("failed to initialize db tables: %w", err)
 	}
@@ -49,9 +50,6 @@ func NewDBStore(dbPath string) (*DBStore, error) {
 }
 
 func (s *DBStore) initTables() error {
-	_, _ = s.db.Exec("ALTER TABLE websites ADD COLUMN deep_diagnostics_enabled INTEGER DEFAULT 0;")
-	_, _ = s.db.Exec("ALTER TABLE users ADD COLUMN two_factor_enabled INTEGER DEFAULT 0;")
-	_, _ = s.db.Exec("ALTER TABLE users ADD COLUMN two_factor_secret TEXT DEFAULT '';")
 	queries := []string{
 		`CREATE TABLE IF NOT EXISTS users (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -70,12 +68,26 @@ func (s *DBStore) initTables() error {
 			php_version TEXT NOT NULL DEFAULT '8.3',
 			site_type TEXT NOT NULL DEFAULT 'wordpress',
 			app_port INTEGER DEFAULT 0,
-			ssl_enabled INTEGER NOT NULL DEFAULT 1,
+			ssl_enabled INTEGER NOT NULL DEFAULT 0,
 			ssl_provider TEXT DEFAULT 'letsencrypt',
 			ssl_auto_renew INTEGER DEFAULT 1,
+			force_https INTEGER DEFAULT 0,
+			hsts_enabled INTEGER DEFAULT 0,
+			site_title TEXT DEFAULT '',
+			db_name TEXT DEFAULT '',
+			db_user TEXT DEFAULT '',
+			db_pass TEXT DEFAULT '',
+			db_host TEXT DEFAULT 'localhost',
+			db_engine TEXT DEFAULT 'mysql',
+			deep_diagnostics_enabled INTEGER DEFAULT 0,
 			status TEXT NOT NULL DEFAULT 'active',
 			tracking_id TEXT NOT NULL,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS kv_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
 		`CREATE TABLE IF NOT EXISTS security_events (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,12 +185,67 @@ func (s *DBStore) initTables() error {
 			last_run TEXT DEFAULT 'Never',
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
+		`CREATE TABLE IF NOT EXISTS site_metrics (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			domain TEXT NOT NULL,
+			ts INTEGER NOT NULL,
+			cpu_percent REAL NOT NULL DEFAULT 0,
+			ram_mb REAL NOT NULL DEFAULT 0,
+			ram_percent REAL NOT NULL DEFAULT 0,
+			processes INTEGER NOT NULL DEFAULT 0,
+			req_per_min REAL NOT NULL DEFAULT 0,
+			bandwidth_kbps REAL NOT NULL DEFAULT 0,
+			disk_mb REAL NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_site_metrics_domain_ts ON site_metrics(domain, ts);`,
+		`CREATE TABLE IF NOT EXISTS database_users (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			team_id INTEGER DEFAULT 1,
+			username TEXT NOT NULL,
+			password TEXT DEFAULT '',
+			engine TEXT NOT NULL DEFAULT 'mysql',
+			host TEXT NOT NULL DEFAULT 'localhost',
+			status TEXT NOT NULL DEFAULT 'active',
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(username, engine, host)
+		);`,
+		`CREATE TABLE IF NOT EXISTS database_grants (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			database_name TEXT NOT NULL,
+			username TEXT NOT NULL,
+			engine TEXT NOT NULL DEFAULT 'mysql',
+			host TEXT NOT NULL DEFAULT 'localhost',
+			privileges TEXT NOT NULL DEFAULT 'ALL PRIVILEGES',
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE(database_name, username, engine, host)
+		);`,
 	}
 
 	for _, q := range queries {
 		if _, err := s.db.Exec(q); err != nil {
 			log.Printf("[WARN] Error running table DDL query: %v", err)
 		}
+	}
+
+	// Idempotent schema migrations for existing SQLite databases
+	migrations := []string{
+		"ALTER TABLE websites ADD COLUMN deep_diagnostics_enabled INTEGER DEFAULT 0;",
+		"ALTER TABLE websites ADD COLUMN db_name TEXT DEFAULT '';",
+		"ALTER TABLE websites ADD COLUMN db_user TEXT DEFAULT '';",
+		"ALTER TABLE websites ADD COLUMN db_pass TEXT DEFAULT '';",
+		"ALTER TABLE websites ADD COLUMN db_host TEXT DEFAULT 'localhost';",
+		"ALTER TABLE websites ADD COLUMN db_engine TEXT DEFAULT 'mysql';",
+		"ALTER TABLE websites ADD COLUMN force_https INTEGER DEFAULT 0;",
+		"ALTER TABLE websites ADD COLUMN hsts_enabled INTEGER DEFAULT 0;",
+		"ALTER TABLE websites ADD COLUMN site_title TEXT DEFAULT '';",
+		"ALTER TABLE websites ADD COLUMN app_port INTEGER DEFAULT 0;",
+		"ALTER TABLE users ADD COLUMN two_factor_enabled INTEGER DEFAULT 0;",
+		"ALTER TABLE users ADD COLUMN two_factor_secret TEXT DEFAULT '';",
+		"ALTER TABLE security_events ADD COLUMN username TEXT DEFAULT '';",
+		"ALTER TABLE security_events ADD COLUMN ip_address TEXT DEFAULT '';",
+	}
+	for _, m := range migrations {
+		_, _ = s.db.Exec(m)
 	}
 
 	return nil
@@ -194,18 +261,156 @@ func (s *DBStore) seedInitialData() {
 	var userCount int
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM users").Scan(&userCount)
 	if userCount == 0 {
-		hash, _ := HashPassword("admin123")
-		_, _ = s.db.Exec("INSERT INTO users (username, password_hash, role, two_factor_enabled, two_factor_secret) VALUES (?, ?, ?, 0, '')", "admin", hash, "admin")
-		log.Printf("[INFO] Initialized default admin user (Username: admin)")
+		initialPass := strings.TrimSpace(os.Getenv("HZ_ADMIN_PASSWORD"))
+		generated := false
+		if initialPass == "" {
+			initialPass = GenerateSecurePassword(20)
+			generated = true
+		}
+		hash, err := HashPassword(initialPass)
+		if err == nil {
+			_, _ = s.db.Exec("INSERT INTO users (username, password_hash, role, two_factor_enabled, two_factor_secret) VALUES (?, ?, ?, 0, '')", "admin", hash, "admin")
+			if generated && s.dbDir != "" {
+				pwFile := filepath.Join(s.dbDir, "initial_admin_password.txt")
+				_ = os.WriteFile(pwFile, []byte(initialPass+"\n"), 0600)
+				log.Printf("[SECURITY] Generated one-time initial admin password saved to %s (chmod 600). Change it immediately after first sign-in.", pwFile)
+			} else {
+				log.Printf("[INFO] Initialized master admin user (Username: admin) from HZ_ADMIN_PASSWORD")
+			}
+		}
 	}
 
 	var keyCount int
 	_ = s.db.QueryRow("SELECT COUNT(*) FROM api_keys").Scan(&keyCount)
 	if keyCount == 0 {
-		defaultKey := "hz_agent_secret_key_2026"
-		keyHash := HashAPIKey(defaultKey)
-		_, _ = s.db.Exec("INSERT INTO api_keys (name, key_hash, prefix, role) VALUES (?, ?, ?, ?)", "Default Security Agent Key", keyHash, "hz_agent", "agent")
+		agentKey := strings.TrimSpace(os.Getenv("HZ_AGENT_API_KEY"))
+		generated := false
+		if agentKey == "" {
+			agentKey = "hz_ak_" + GenerateRandomHex(24)
+			generated = true
+		}
+		keyHash := HashAPIKey(agentKey)
+		prefix := agentKey
+		if len(prefix) > 12 {
+			prefix = prefix[:12]
+		}
+		_, _ = s.db.Exec("INSERT INTO api_keys (name, key_hash, prefix, role) VALUES (?, ?, ?, ?)", "Host Security Agent Key", keyHash, prefix, "agent")
+		if generated && s.dbDir != "" {
+			keyFile := filepath.Join(s.dbDir, "agent_api_key.txt")
+			_ = os.WriteFile(keyFile, []byte(agentKey+"\n"), 0600)
+			log.Printf("[SECURITY] Generated unique agent API key saved to %s (chmod 600).", keyFile)
+		}
 	}
+}
+
+func (s *DBStore) GetSetting(key string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var val string
+	err := s.db.QueryRow("SELECT value FROM kv_settings WHERE key = ?", key).Scan(&val)
+	if err != nil {
+		return "", false
+	}
+	return val, true
+}
+
+func (s *DBStore) SetSetting(key, val string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec("INSERT INTO kv_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP", key, val)
+	return err
+}
+
+func (s *DBStore) CreateUser(username, passwordHash, role string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec("INSERT INTO users (username, password_hash, role, two_factor_enabled, two_factor_secret) VALUES (?, ?, ?, 0, '')", username, passwordHash, role)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *DBStore) UpdateUserRole(username, role string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec("UPDATE users SET role = ? WHERE username = ?", role, username)
+	return err
+}
+
+func (s *DBStore) DeleteUser(username string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec("DELETE FROM users WHERE username = ?", username)
+	return err
+}
+
+func (s *DBStore) GetPrimaryAPIKeyPrefix() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var prefix string
+	_ = s.db.QueryRow("SELECT prefix FROM api_keys ORDER BY id DESC LIMIT 1").Scan(&prefix)
+	return prefix
+}
+
+func (s *DBStore) RotateAgentAPIKey() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	newKey := "hz_ak_" + GenerateRandomHex(24)
+	keyHash := HashAPIKey(newKey)
+	prefix := newKey[:12]
+	_, _ = s.db.Exec("DELETE FROM api_keys WHERE role = 'agent'")
+	if _, err := s.db.Exec("INSERT INTO api_keys (name, key_hash, prefix, role) VALUES (?, ?, ?, ?)", "Host Security Agent Key", keyHash, prefix, "agent"); err != nil {
+		return "", err
+	}
+	if s.dbDir != "" {
+		_ = os.WriteFile(filepath.Join(s.dbDir, "agent_api_key.txt"), []byte(newKey+"\n"), 0600)
+	}
+	return newKey, nil
+}
+
+// FTP Accounts CRUD
+func (s *DBStore) GetFTPAccounts() []models.FTPAccount {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rows, err := s.db.Query("SELECT id, COALESCE(website_id, 0), domain_name, username, path, status, created_at FROM ftp_accounts ORDER BY id DESC")
+	if err != nil {
+		return []models.FTPAccount{}
+	}
+	defer rows.Close()
+	list := make([]models.FTPAccount, 0)
+	for rows.Next() {
+		var a models.FTPAccount
+		var createdAtStr string
+		if err := rows.Scan(&a.ID, &a.WebsiteID, &a.DomainName, &a.Username, &a.Path, &a.Status, &createdAtStr); err == nil {
+			a.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", createdAtStr)
+			list = append(list, a)
+		}
+	}
+	return list
+}
+
+func (s *DBStore) AddFTPAccount(a models.FTPAccount) (models.FTPAccount, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a.CreatedAt = time.Now()
+	if a.Status == "" {
+		a.Status = "active"
+	}
+	res, err := s.db.Exec("INSERT INTO ftp_accounts (website_id, domain_name, username, path, status) VALUES (?, ?, ?, ?, ?)",
+		a.WebsiteID, a.DomainName, a.Username, a.Path, a.Status)
+	if err != nil {
+		return a, err
+	}
+	a.ID, _ = res.LastInsertId()
+	return a, nil
+}
+
+func (s *DBStore) DeleteFTPAccount(username string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec("DELETE FROM ftp_accounts WHERE username = ?", username)
+	return err
 }
 
 // GetUsers returns all registered users
@@ -284,7 +489,12 @@ func (s *DBStore) GetWebsites() []models.Website {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rows, err := s.db.Query("SELECT id, team_id, domain_name, document_root, php_version, site_type, ssl_enabled, ssl_provider, status, tracking_id, created_at FROM websites ORDER BY id DESC")
+	rows, err := s.db.Query(`SELECT id, team_id, domain_name, document_root, php_version, site_type,
+		COALESCE(app_port, 0), ssl_enabled, COALESCE(ssl_provider, 'letsencrypt'), COALESCE(ssl_auto_renew, 1),
+		COALESCE(force_https, 0), COALESCE(hsts_enabled, 0), COALESCE(site_title, ''),
+		COALESCE(db_name, ''), COALESCE(db_user, ''), COALESCE(db_pass, ''), COALESCE(db_host, 'localhost'), COALESCE(db_engine, 'mysql'),
+		COALESCE(deep_diagnostics_enabled, 0), status, tracking_id, created_at
+		FROM websites ORDER BY id DESC`)
 	if err != nil {
 		return []models.Website{}
 	}
@@ -293,24 +503,28 @@ func (s *DBStore) GetWebsites() []models.Website {
 	list := make([]models.Website, 0)
 	for rows.Next() {
 		var w models.Website
-		var sslInt int
+		var sslInt, autoRenewInt, forceHTTPSInt, hstsInt, diagInt int
 		var createdAtStr string
-		if err := rows.Scan(&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType, &sslInt, &w.SSLProvider, &w.Status, &w.TrackingID, &createdAtStr); err == nil {
+		if err := rows.Scan(
+			&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType,
+			&w.AppPort, &sslInt, &w.SSLProvider, &autoRenewInt,
+			&forceHTTPSInt, &hstsInt, &w.SiteTitle,
+			&w.DBName, &w.DBUser, &w.DBPass, &w.DBHost, &w.DBEngine,
+			&diagInt, &w.Status, &w.TrackingID, &createdAtStr,
+		); err == nil {
 			w.SSLEnabled = sslInt == 1
-			w.SSLAutoRenew = true
-			w.PHPSettings = models.PHPSettings{
-				MemoryLimit:       "256M",
-				UploadMaxFilesize: "64M",
-				MaxExecutionTime:  300,
-				DisplayErrors:     false,
-				OpcacheEnabled:    true,
+			w.SSLAutoRenew = autoRenewInt == 1
+			w.ForceHTTPS = forceHTTPSInt == 1
+			w.HSTSEnabled = hstsInt == 1
+			w.DeepDiagnosticsEnabled = diagInt == 1
+			if s.diagSites != nil {
+				if v, ok := s.diagSites[strings.ToLower(w.DomainName)]; ok {
+					w.DeepDiagnosticsEnabled = v
+				}
 			}
 			w.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", createdAtStr)
 			if w.PreviewURL == "" {
-				w.PreviewURL = "/sites/" + w.DomainName + "/"
-			}
-			if s.diagSites != nil {
-				w.DeepDiagnosticsEnabled = s.diagSites[strings.ToLower(w.DomainName)]
+				w.PreviewURL = SitePublicURL(w.DomainName)
 			}
 			list = append(list, w)
 		}
@@ -326,17 +540,41 @@ func (s *DBStore) AddWebsite(w models.Website) models.Website {
 	if w.TrackingID == "" {
 		w.TrackingID = fmt.Sprintf("trk_%d", time.Now().UnixNano())
 	}
-	sslInt := 0
-	if w.SSLEnabled {
-		sslInt = 1
+	boolInt := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
 	}
 
-	res, err := s.db.Exec("INSERT INTO websites (team_id, domain_name, document_root, php_version, site_type, ssl_enabled, ssl_provider, status, tracking_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		w.TeamID, w.DomainName, w.DocumentRoot, w.PHPVersion, w.SiteType, sslInt, w.SSLProvider, w.Status, w.TrackingID)
+	res, err := s.db.Exec(`INSERT INTO websites (
+		team_id, domain_name, document_root, php_version, site_type, app_port,
+		ssl_enabled, ssl_provider, ssl_auto_renew, force_https, hsts_enabled,
+		site_title, db_name, db_user, db_pass, db_host, db_engine,
+		deep_diagnostics_enabled, status, tracking_id
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.TeamID, w.DomainName, w.DocumentRoot, w.PHPVersion, w.SiteType, w.AppPort,
+		boolInt(w.SSLEnabled), w.SSLProvider, boolInt(w.SSLAutoRenew), boolInt(w.ForceHTTPS), boolInt(w.HSTSEnabled),
+		w.SiteTitle, w.DBName, w.DBUser, w.DBPass, w.DBHost, w.DBEngine,
+		boolInt(w.DeepDiagnosticsEnabled), w.Status, w.TrackingID)
 	if err == nil {
 		w.ID, _ = res.LastInsertId()
 	}
 	return w
+}
+
+func (s *DBStore) UpdateWebsiteSSL(domain string, enabled bool, forceHTTPS bool, provider string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	enInt, fhInt := 0, 0
+	if enabled {
+		enInt = 1
+	}
+	if forceHTTPS {
+		fhInt = 1
+	}
+	_, err := s.db.Exec("UPDATE websites SET ssl_enabled = ?, force_https = ?, ssl_provider = ? WHERE LOWER(domain_name) = LOWER(?)", enInt, fhInt, provider, domain)
+	return err
 }
 
 
@@ -359,10 +597,16 @@ func (s *DBStore) SetWebsiteDeepDiagnostics(domain string, enabled bool) bool {
 func (s *DBStore) GetWebsiteDeepDiagnostics(domain string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.diagSites == nil {
-		return false
+	if s.diagSites != nil {
+		if v, ok := s.diagSites[strings.ToLower(domain)]; ok {
+			return v
+		}
 	}
-	return s.diagSites[strings.ToLower(domain)]
+	var diagInt int
+	if err := s.db.QueryRow("SELECT COALESCE(deep_diagnostics_enabled, 0) FROM websites WHERE LOWER(domain_name) = LOWER(?)", domain).Scan(&diagInt); err == nil {
+		return diagInt == 1
+	}
+	return false
 }
 
 func (s *DBStore) DeleteWebsite(id int64) bool {
@@ -382,16 +626,27 @@ func (s *DBStore) GetWebsiteByID(id int64) (*models.Website, error) {
 	defer s.mu.RUnlock()
 
 	var w models.Website
-	var sslInt int
+	var sslInt, autoRenewInt, forceHTTPSInt, hstsInt, diagInt int
 	var createdAtStr string
-	err := s.db.QueryRow("SELECT id, team_id, domain_name, document_root, php_version, site_type, ssl_enabled, ssl_provider, status, tracking_id, created_at FROM websites WHERE id = ?", id).
-		Scan(&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType, &sslInt, &w.SSLProvider, &w.Status, &w.TrackingID, &createdAtStr)
+	err := s.db.QueryRow(`SELECT id, team_id, domain_name, document_root, php_version, site_type,
+		COALESCE(app_port, 0), ssl_enabled, COALESCE(ssl_provider, 'letsencrypt'), COALESCE(ssl_auto_renew, 1),
+		COALESCE(force_https, 0), COALESCE(hsts_enabled, 0), COALESCE(site_title, ''),
+		COALESCE(db_name, ''), COALESCE(db_user, ''), COALESCE(db_pass, ''), COALESCE(db_host, 'localhost'), COALESCE(db_engine, 'mysql'),
+		COALESCE(deep_diagnostics_enabled, 0), status, tracking_id, created_at
+		FROM websites WHERE id = ?`, id).
+		Scan(&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType,
+			&w.AppPort, &sslInt, &w.SSLProvider, &autoRenewInt,
+			&forceHTTPSInt, &hstsInt, &w.SiteTitle,
+			&w.DBName, &w.DBUser, &w.DBPass, &w.DBHost, &w.DBEngine,
+			&diagInt, &w.Status, &w.TrackingID, &createdAtStr)
 	if err != nil {
 		return nil, err
 	}
 	w.SSLEnabled = sslInt == 1
-	w.SSLAutoRenew = true
-	w.PHPSettings = models.PHPSettings{MemoryLimit: "256M", UploadMaxFilesize: "64M", MaxExecutionTime: 300, DisplayErrors: false, OpcacheEnabled: true}
+	w.SSLAutoRenew = autoRenewInt == 1
+	w.ForceHTTPS = forceHTTPSInt == 1
+	w.HSTSEnabled = hstsInt == 1
+	w.DeepDiagnosticsEnabled = diagInt == 1
 	w.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", createdAtStr)
 	return &w, nil
 }
@@ -401,16 +656,27 @@ func (s *DBStore) GetWebsiteByDomain(domain string) (*models.Website, error) {
 	defer s.mu.RUnlock()
 
 	var w models.Website
-	var sslInt int
+	var sslInt, autoRenewInt, forceHTTPSInt, hstsInt, diagInt int
 	var createdAtStr string
-	err := s.db.QueryRow("SELECT id, team_id, domain_name, document_root, php_version, site_type, ssl_enabled, ssl_provider, status, tracking_id, created_at FROM websites WHERE LOWER(domain_name) = LOWER(?)", domain).
-		Scan(&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType, &sslInt, &w.SSLProvider, &w.Status, &w.TrackingID, &createdAtStr)
+	err := s.db.QueryRow(`SELECT id, team_id, domain_name, document_root, php_version, site_type,
+		COALESCE(app_port, 0), ssl_enabled, COALESCE(ssl_provider, 'letsencrypt'), COALESCE(ssl_auto_renew, 1),
+		COALESCE(force_https, 0), COALESCE(hsts_enabled, 0), COALESCE(site_title, ''),
+		COALESCE(db_name, ''), COALESCE(db_user, ''), COALESCE(db_pass, ''), COALESCE(db_host, 'localhost'), COALESCE(db_engine, 'mysql'),
+		COALESCE(deep_diagnostics_enabled, 0), status, tracking_id, created_at
+		FROM websites WHERE LOWER(domain_name) = LOWER(?)`, domain).
+		Scan(&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType,
+			&w.AppPort, &sslInt, &w.SSLProvider, &autoRenewInt,
+			&forceHTTPSInt, &hstsInt, &w.SiteTitle,
+			&w.DBName, &w.DBUser, &w.DBPass, &w.DBHost, &w.DBEngine,
+			&diagInt, &w.Status, &w.TrackingID, &createdAtStr)
 	if err != nil {
 		return nil, err
 	}
 	w.SSLEnabled = sslInt == 1
-	w.SSLAutoRenew = true
-	w.PHPSettings = models.PHPSettings{MemoryLimit: "256M", UploadMaxFilesize: "64M", MaxExecutionTime: 300, DisplayErrors: false, OpcacheEnabled: true}
+	w.SSLAutoRenew = autoRenewInt == 1
+	w.ForceHTTPS = forceHTTPSInt == 1
+	w.HSTSEnabled = hstsInt == 1
+	w.DeepDiagnosticsEnabled = diagInt == 1
 	w.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", createdAtStr)
 	return &w, nil
 }
@@ -830,6 +1096,8 @@ func (s *DBStore) Close() error {
 
 // CreateSession inserts or updates an active user session
 func (s *DBStore) CreateSession(sess models.UserSession) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	query := `INSERT OR REPLACE INTO user_sessions (
 		id, user_id, username, role, ip_address, mac_address, user_agent, device_info, location, token_hash, is_active, created_at, last_active
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -842,6 +1110,8 @@ func (s *DBStore) CreateSession(sess models.UserSession) error {
 
 // GetActiveSessions returns all active sessions (is_active = 1) ordered by last_active DESC
 func (s *DBStore) GetActiveSessions() []models.UserSession {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	query := `SELECT id, user_id, username, role, ip_address, mac_address, user_agent, device_info, location, token_hash, is_active, created_at, last_active
 	          FROM user_sessions WHERE is_active = 1 ORDER BY last_active DESC`
 	rows, err := s.db.Query(query)
@@ -872,6 +1142,8 @@ func (s *DBStore) GetActiveSessions() []models.UserSession {
 
 // GetUserSessions returns all active sessions for a specific user
 func (s *DBStore) GetUserSessions(username string) []models.UserSession {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	query := `SELECT id, user_id, username, role, ip_address, mac_address, user_agent, device_info, location, token_hash, is_active, created_at, last_active
 	          FROM user_sessions WHERE username = ? AND is_active = 1 ORDER BY last_active DESC`
 	rows, err := s.db.Query(query, username)
@@ -902,20 +1174,46 @@ func (s *DBStore) GetUserSessions(username string) []models.UserSession {
 
 // TouchSession updates the last_active timestamp for a token hash
 func (s *DBStore) TouchSession(tokenHash string) {
-	if tokenHash != "" {
-		_, _ = s.db.Exec(`UPDATE user_sessions SET last_active = CURRENT_TIMESTAMP WHERE token_hash = ? AND is_active = 1`, tokenHash)
+	if tokenHash == "" {
+		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.db.Exec(`UPDATE user_sessions SET last_active = CURRENT_TIMESTAMP WHERE token_hash = ? AND is_active = 1`, tokenHash)
 }
 
 // RevokeSession terminates a session by ID
 func (s *DBStore) RevokeSession(sessionID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, err := s.db.Exec(`UPDATE user_sessions SET is_active = 0 WHERE id = ?`, sessionID)
+	return err
+}
+
+// RevokeSessionByTokenHash terminates a session by token hash (used on logout)
+func (s *DBStore) RevokeSessionByTokenHash(tokenHash string) error {
+	if tokenHash == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE user_sessions SET is_active = 0 WHERE token_hash = ?`, tokenHash)
 	return err
 }
 
 // RevokeAllUserSessionsExcept terminates all active sessions for a user except the specified one
 func (s *DBStore) RevokeAllUserSessionsExcept(username string, exceptID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, err := s.db.Exec(`UPDATE user_sessions SET is_active = 0 WHERE username = ? AND id != ?`, username, exceptID)
+	return err
+}
+
+// RevokeAllUserSessionsExceptToken terminates all active sessions for a user except the specified token hash
+func (s *DBStore) RevokeAllUserSessionsExceptToken(username string, exceptTokenHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`UPDATE user_sessions SET is_active = 0 WHERE username = ? AND token_hash != ?`, username, exceptTokenHash)
 	return err
 }
 
@@ -924,6 +1222,8 @@ func (s *DBStore) IsSessionRevoked(tokenHash string) bool {
 	if tokenHash == "" {
 		return false
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var isActive int
 	err := s.db.QueryRow(`SELECT is_active FROM user_sessions WHERE token_hash = ?`, tokenHash).Scan(&isActive)
 	if err != nil {
@@ -934,6 +1234,8 @@ func (s *DBStore) IsSessionRevoked(tokenHash string) bool {
 
 // RevokeAllSessionsExceptToken terminates all active sessions except the specified token hash
 func (s *DBStore) RevokeAllSessionsExceptToken(tokenHash string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, err := s.db.Exec("UPDATE user_sessions SET is_active = 0 WHERE token_hash != ?", tokenHash)
 	return err
 }

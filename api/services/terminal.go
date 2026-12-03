@@ -1,14 +1,19 @@
 package services
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func ExecuteTerminalCommand(domain string, cmdStr string) (string, string, error) {
+	if !ValidDomain(domain) {
+		return "", "", fmt.Errorf("invalid domain name")
+	}
 	docRoot := SiteRootDir(domain)
 	if _, err := os.Stat(docRoot); os.IsNotExist(err) {
 		localFallback := filepath.Join("./data/sites", domain)
@@ -31,12 +36,18 @@ func ExecuteTerminalCommand(domain string, cmdStr string) (string, string, error
 		}
 	}
 
-	cmd := exec.Command("bash", "-c", cmdStr)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "bash", "-c", cmdStr)
 	cmd.Dir = docRoot
 
 	outBytes, err := cmd.CombinedOutput()
 	output := RedactSecrets(string(outBytes))
 
+	if ctx.Err() == context.DeadlineExceeded {
+		return output + "\n[Command timed out after 30s]", docRoot, fmt.Errorf("command timed out")
+	}
 	if err != nil && output == "" {
 		output = err.Error()
 	}

@@ -2,6 +2,8 @@ package services
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
 	"log"
 	"os"
@@ -309,10 +311,14 @@ define( 'DB_HOST', '%s' );
 define( 'DB_CHARSET', 'utf8mb4' );
 define( 'DB_COLLATE', '' );
 
-define( 'AUTH_KEY',         'put-your-unique-phrase-here' );
-define( 'SECURE_AUTH_KEY',  'put-your-unique-phrase-here' );
-define( 'LOGGED_IN_KEY',    'put-your-unique-phrase-here' );
-define( 'NONCE_KEY',        'put-your-unique-phrase-here' );
+define( 'AUTH_KEY',         '%s' );
+define( 'SECURE_AUTH_KEY',  '%s' );
+define( 'LOGGED_IN_KEY',    '%s' );
+define( 'NONCE_KEY',        '%s' );
+define( 'AUTH_SALT',        '%s' );
+define( 'SECURE_AUTH_SALT', '%s' );
+define( 'LOGGED_IN_SALT',   '%s' );
+define( 'NONCE_SALT',       '%s' );
 
 $table_prefix = 'wp_';
 define( 'WP_DEBUG', false );
@@ -321,22 +327,113 @@ if ( ! defined( 'ABSPATH' ) ) {
 	define( 'ABSPATH', __DIR__ . '/' );
 }
 require_once ABSPATH . 'wp-settings.php';
-`, site.DomainName, site.DBName, site.DBUser, site.DBPass, site.DBHost)
+`, site.DomainName, site.DBName, site.DBUser, site.DBPass, site.DBHost,
+			GenerateRandomHex(32), GenerateRandomHex(32), GenerateRandomHex(32), GenerateRandomHex(32),
+			GenerateRandomHex(32), GenerateRandomHex(32), GenerateRandomHex(32), GenerateRandomHex(32))
 
 	case "laravel":
-		return fmt.Sprintf(`APP_NAME="%s"
+		appURL := strings.TrimRight(SitePublicURL(site.DomainName), "/")
+		appName := site.SiteTitle
+		if appName == "" {
+			appName = site.DomainName
+		}
+		appKey := site.AppKey
+		if appKey == "" {
+			rawKey := make([]byte, 32)
+			_, _ = rand.Read(rawKey)
+			appKey = "base64:" + base64.StdEncoding.EncodeToString(rawKey)
+		}
+		engine := strings.ToLower(strings.TrimSpace(site.DBEngine))
+		mode := strings.ToLower(strings.TrimSpace(site.DBMode))
+		if mode == "none" || engine == "none" {
+			return fmt.Sprintf(`APP_NAME="%s"
 APP_ENV=production
 APP_KEY=%s
 APP_DEBUG=false
-APP_URL=https://%s
+APP_URL=%s
 
 LOG_CHANNEL=stack
 LOG_DEPRECATIONS_CHANNEL=null
 LOG_LEVEL=debug
 
-DB_CONNECTION=mysql
+# Database skipped during provisioning (configure manually if needed)
+# DB_CONNECTION=mysql
+# DB_HOST=127.0.0.1
+# DB_PORT=3306
+# DB_DATABASE=
+# DB_USERNAME=
+# DB_PASSWORD=
+
+BROADCAST_DRIVER=log
+CACHE_DRIVER=file
+FILESYSTEM_DISK=local
+QUEUE_CONNECTION=sync
+SESSION_DRIVER=file
+SESSION_LIFETIME=120
+`, appName, appKey, appURL)
+		}
+		if engine == "sqlite" {
+			sqlitePath := site.DBName
+			if sqlitePath == "" || !strings.Contains(sqlitePath, "/") {
+				sqlitePath = filepath.ToSlash(filepath.Join(site.DocumentRoot, "database", "database.sqlite"))
+			}
+			return fmt.Sprintf(`APP_NAME="%s"
+APP_ENV=production
+APP_KEY=%s
+APP_DEBUG=false
+APP_URL=%s
+
+LOG_CHANNEL=stack
+LOG_DEPRECATIONS_CHANNEL=null
+LOG_LEVEL=debug
+
+DB_CONNECTION=sqlite
+DB_DATABASE=%s
+# DB_HOST=127.0.0.1
+# DB_PORT=3306
+# DB_USERNAME=root
+# DB_PASSWORD=
+
+BROADCAST_DRIVER=log
+CACHE_DRIVER=file
+FILESYSTEM_DISK=local
+QUEUE_CONNECTION=sync
+SESSION_DRIVER=file
+SESSION_LIFETIME=120
+`, appName, appKey, appURL, sqlitePath)
+		}
+		dbConn := "mysql"
+		dbPort := site.DBPort
+		if engine == "pgsql" || engine == "postgresql" || engine == "postgres" {
+			dbConn = "pgsql"
+			if dbPort == 0 {
+				dbPort = 5432
+			}
+		} else if engine == "mariadb" {
+			dbConn = "mariadb"
+			if dbPort == 0 {
+				dbPort = 3306
+			}
+		} else if dbPort == 0 {
+			dbPort = 3306
+		}
+		dbHost := site.DBHost
+		if dbHost == "" {
+			dbHost = "127.0.0.1"
+		}
+		return fmt.Sprintf(`APP_NAME="%s"
+APP_ENV=production
+APP_KEY=%s
+APP_DEBUG=false
+APP_URL=%s
+
+LOG_CHANNEL=stack
+LOG_DEPRECATIONS_CHANNEL=null
+LOG_LEVEL=debug
+
+DB_CONNECTION=%s
 DB_HOST=%s
-DB_PORT=3306
+DB_PORT=%d
 DB_DATABASE=%s
 DB_USERNAME=%s
 DB_PASSWORD=%s
@@ -347,7 +444,7 @@ FILESYSTEM_DISK=local
 QUEUE_CONNECTION=sync
 SESSION_DRIVER=file
 SESSION_LIFETIME=120
-`, site.SiteTitle, site.AppKey, site.DomainName, site.DBHost, site.DBName, site.DBUser, site.DBPass)
+`, appName, appKey, appURL, dbConn, dbHost, dbPort, site.DBName, site.DBUser, site.DBPass)
 
 	case "nodejs":
 		return fmt.Sprintf(`PORT=%d
@@ -363,8 +460,8 @@ DB_PASSWORD=%s
 		return fmt.Sprintf(`PORT=%d
 ENVIRONMENT=production
 ALLOWED_HOSTS=%s,localhost,127.0.0.1
-SECRET_KEY=secret-production-key-generate-random
-`, site.AppPort, site.DomainName)
+SECRET_KEY=%s
+`, site.AppPort, site.DomainName, GenerateRandomHex(32))
 
 	default:
 		return fmt.Sprintf(`<!DOCTYPE html>
@@ -470,6 +567,9 @@ func (v *VHostAutomationEngine) DeprovisionWebsite(domainName string) error {
 
 
 func (v *VHostAutomationEngine) GetNginxVHostConfig(domain string) (string, error) {
+	if !ValidDomain(domain) {
+		return "", fmt.Errorf("invalid domain name")
+	}
 	vhostPath := filepath.Join(v.NginxAvailableDir, domain+".conf")
 	data, err := os.ReadFile(vhostPath)
 	if err != nil {
@@ -480,8 +580,11 @@ func (v *VHostAutomationEngine) GetNginxVHostConfig(domain string) (string, erro
 }
 
 func (v *VHostAutomationEngine) SaveNginxVHostConfig(domain string, content string) error {
+	if !ValidDomain(domain) {
+		return fmt.Errorf("invalid domain name")
+	}
 	if v.DryRun {
-		return nil
+		return fmt.Errorf("cannot write Nginx vhost in non-live mode (run as root with Nginx installed)")
 	}
 	vhostPath := filepath.Join(v.NginxAvailableDir, domain+".conf")
 	

@@ -18,7 +18,7 @@ class DiagnosticSDK
 
     private function __construct(array $config)
     {
-        $this->config = array_merge([
+        $this->config = array_replace_recursive([
             'project_key' => '',
             'environment' => 'production',
             'spool_path' => sys_get_temp_dir() . '/hoatzingenz_spool',
@@ -38,13 +38,14 @@ class DiagnosticSDK
         $this->registerHandlers();
     }
 
-    public static function init(array $config = []): DiagnosticSDK
+    public static function init(array $config = []): ?DiagnosticSDK
     {
         if (self::$instance === null) {
             try {
                 self::$instance = new self($config);
             } catch (\Throwable $e) {
                 // Fail-open: SDK init failure MUST NEVER crash host application
+                return null;
             }
         }
         return self::$instance;

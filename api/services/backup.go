@@ -233,8 +233,11 @@ func EnforceRetentionPolicy(domain string, maxRetention int) {
 }
 
 func GetBackupConfig(domain string) models.BackupConfig {
+	if !ValidDomain(domain) {
+		return models.BackupConfig{DomainName: domain, Schedule: "daily", RetentionCount: 7, StorageType: "local"}
+	}
 	cfgDir := filepath.Join(BackupDir(), "configs")
-	_ = os.MkdirAll(cfgDir, 0755)
+	_ = os.MkdirAll(cfgDir, 0700)
 	file := filepath.Join(cfgDir, domain+".json")
 
 	var cfg models.BackupConfig
@@ -257,15 +260,18 @@ func GetBackupConfig(domain string) models.BackupConfig {
 }
 
 func SaveBackupConfig(cfg models.BackupConfig) error {
+	if !ValidDomain(cfg.DomainName) {
+		return fmt.Errorf("invalid domain name")
+	}
 	cfgDir := filepath.Join(BackupDir(), "configs")
-	_ = os.MkdirAll(cfgDir, 0755)
+	_ = os.MkdirAll(cfgDir, 0700)
 	file := filepath.Join(cfgDir, cfg.DomainName+".json")
 	cfg.UpdatedAt = time.Now()
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(file, data, 0644)
+	return os.WriteFile(file, data, 0600)
 }
 
 func UploadToS3(filePath string, s3 models.S3Config) error {
@@ -321,9 +327,13 @@ func UploadToS3(filePath string, s3 models.S3Config) error {
 	payloadHash := hex.EncodeToString(hasher.Sum(nil))
 	req.Header.Set("x-amz-content-sha256", payloadHash)
 
+	canonicalURI := req.URL.EscapedPath()
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
 	canonicalHeaders := fmt.Sprintf("content-type:application/gzip\nhost:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", req.URL.Host, payloadHash, dateStr)
 	signedHeaders := "content-type;host;x-amz-content-sha256;x-amz-date"
-	canonicalReq := fmt.Sprintf("PUT\n/%s\n\n%s\n%s\n%s", objectKey, canonicalHeaders, signedHeaders, payloadHash)
+	canonicalReq := fmt.Sprintf("PUT\n%s\n\n%s\n%s\n%s", canonicalURI, canonicalHeaders, signedHeaders, payloadHash)
 
 	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dayStr, region)
 	reqHash := sha256.Sum256([]byte(canonicalReq))
@@ -355,23 +365,24 @@ func UploadToS3(filePath string, s3 models.S3Config) error {
 }
 
 func UploadToSFTP(filePath string, sftp models.SFTPConfig) error {
-	if sftp.Host == "" || sftp.Username == "" {
-		return fmt.Errorf("SFTP host and username required")
+	host, port, user, err := validateSSHParams(sftp.Host, sftp.Port, sftp.Username)
+	if err != nil {
+		return fmt.Errorf("invalid SFTP parameters: %w", err)
 	}
-	port := sftp.Port
-	if port <= 0 {
-		port = 22
-	}
-	remoteDir := sftp.RemoteDir
+	remoteDir := strings.TrimSpace(sftp.RemoteDir)
 	if remoteDir == "" {
 		remoteDir = "/backups"
 	}
+	if strings.Contains(remoteDir, "..") || strings.ContainsAny(remoteDir, ";|&`$()") {
+		return fmt.Errorf("invalid SFTP remote directory")
+	}
 
 	filename := filepath.Base(filePath)
-	remotePath := filepath.Join(remoteDir, filename)
+	remotePath := filepath.ToSlash(filepath.Join(remoteDir, filename))
 
 	if sshPath, err := exec.LookPath("sshpass"); err == nil && sftp.Password != "" {
-		cmd := exec.Command(sshPath, "-p", sftp.Password, "scp", "-P", fmt.Sprintf("%d", port), "-o", "StrictHostKeyChecking=no", filePath, fmt.Sprintf("%s@%s:%s", sftp.Username, sftp.Host, remotePath))
+		cmd := exec.Command(sshPath, "-e", "scp", "-P", fmt.Sprintf("%d", port), "-o", "StrictHostKeyChecking=accept-new", filePath, fmt.Sprintf("%s@%s:%s", user, host, remotePath))
+		cmd.Env = append(os.Environ(), "SSHPASS="+sftp.Password)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("SFTP transfer error: %s (%v)", string(out), err)
@@ -379,7 +390,7 @@ func UploadToSFTP(filePath string, sftp models.SFTPConfig) error {
 		return nil
 	}
 
-	cmd := exec.Command("scp", "-P", fmt.Sprintf("%d", port), "-o", "StrictHostKeyChecking=no", filePath, fmt.Sprintf("%s@%s:%s", sftp.Username, sftp.Host, remotePath))
+	cmd := exec.Command("scp", "-P", fmt.Sprintf("%d", port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", filePath, fmt.Sprintf("%s@%s:%s", user, host, remotePath))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("SFTP transfer error: %s (%v)", string(out), err)
@@ -390,15 +401,77 @@ func UploadToSFTP(filePath string, sftp models.SFTPConfig) error {
 func TestStorageConnection(cfg models.BackupConfig) error {
 	if cfg.StorageType == "s3" {
 		if cfg.S3.Bucket == "" || cfg.S3.AccessKey == "" || cfg.S3.SecretKey == "" {
-			return fmt.Errorf("Bucket name, access key, and secret key are required for S3")
+			return fmt.Errorf("bucket name, access key, and secret key are required for S3")
+		}
+		region := cfg.S3.Region
+		if region == "" {
+			region = "us-east-1"
+		}
+		endpoint := strings.TrimSpace(cfg.S3.Endpoint)
+		if endpoint == "" {
+			endpoint = fmt.Sprintf("https://%s.s3.%s.amazonaws.com/", cfg.S3.Bucket, region)
+		} else {
+			if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+				endpoint = "https://" + endpoint
+			}
+			endpoint = fmt.Sprintf("%s/%s/", strings.TrimSuffix(endpoint, "/"), cfg.S3.Bucket)
+		}
+
+		req, err := http.NewRequest(http.MethodHead, endpoint, nil)
+		if err != nil {
+			return fmt.Errorf("invalid S3 endpoint URL: %w", err)
+		}
+		now := time.Now().UTC()
+		dateStr := now.Format("20060102T150405Z")
+		dayStr := now.Format("20060102")
+		emptyHash := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+		req.Header.Set("x-amz-date", dateStr)
+		req.Header.Set("x-amz-content-sha256", emptyHash)
+
+		canonicalURI := req.URL.EscapedPath()
+		if canonicalURI == "" {
+			canonicalURI = "/"
+		}
+		canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", req.URL.Host, emptyHash, dateStr)
+		signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+		canonicalReq := fmt.Sprintf("HEAD\n%s\n\n%s\n%s\n%s", canonicalURI, canonicalHeaders, signedHeaders, emptyHash)
+		scope := fmt.Sprintf("%s/%s/s3/aws4_request", dayStr, region)
+		reqHash := sha256.Sum256([]byte(canonicalReq))
+		stringToSign := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%s", dateStr, scope, hex.EncodeToString(reqHash[:]))
+		kDate := hmacSHA256([]byte("AWS4"+cfg.S3.SecretKey), []byte(dayStr))
+		kRegion := hmacSHA256(kDate, []byte(region))
+		kService := hmacSHA256(kRegion, []byte("s3"))
+		kSigning := hmacSHA256(kService, []byte("aws4_request"))
+		signature := hex.EncodeToString(hmacSHA256(kSigning, []byte(stringToSign)))
+		req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s", cfg.S3.AccessKey, scope, signedHeaders, signature))
+
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("S3 connectivity failed: %w", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("S3 bucket verification failed with HTTP %d", resp.StatusCode)
 		}
 		return nil
 	}
 	if cfg.StorageType == "sftp" {
-		if cfg.SFTP.Host == "" || cfg.SFTP.Username == "" {
-			return fmt.Errorf("SFTP host and username are required")
+		host, port, user, err := validateSSHParams(cfg.SFTP.Host, cfg.SFTP.Port, cfg.SFTP.Username)
+		if err != nil {
+			return err
 		}
-		return nil
+		if cfg.SFTP.Password != "" {
+			if sshpassBin, err := exec.LookPath("sshpass"); err == nil {
+				cmd := exec.Command(sshpassBin, "-e", "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "-p", fmt.Sprintf("%d", port), fmt.Sprintf("%s@%s", user, host), "echo", "ok")
+				cmd.Env = append(os.Environ(), "SSHPASS="+cfg.SFTP.Password)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					return fmt.Errorf("SFTP authentication failed: %s (%v)", strings.TrimSpace(string(out)), err)
+				}
+				return nil
+			}
+		}
+		return GetMigrationService().TestSSHConnection(host, port, user)
 	}
 	return nil
 }

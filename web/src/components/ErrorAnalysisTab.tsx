@@ -150,49 +150,39 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
     try {
       const res = await fetch(`${apiBase}/api/v1/diagnostics/errors`, {
         method: 'POST',
-        headers: getHeaders(),
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'read_code_snippet',
           file: incident.file || '',
-          line: incident.line || 33,
+          line: incident.line || 1,
         }),
       });
       const data = await res.json();
-      if (res.ok && data.snippet) {
+      if (res.ok && Array.isArray(data.snippet)) {
         setCodeSnippet(data.snippet);
       } else {
-        // Fallback realistic code context
-        generateFallbackSnippet(incident);
+        setCodeSnippet([]);
       }
     } catch {
-      generateFallbackSnippet(incident);
+      setCodeSnippet([]);
     } finally {
       setLoadingSnippet(false);
     }
   };
 
-  const generateFallbackSnippet = (incident: ErrorDiagnostic) => {
-    const line = incident.line || 42;
-    setCodeSnippet([
-      { line_number: line - 4, code: '    public function initializeTelemetryEarly(): void {', is_error: false },
-      { line_number: line - 3, code: '        $payload = [\'status\' => \'booting\', \'timestamp\' => time()];', is_error: false },
-      { line_number: line - 2, code: '        $this->transmitPayload($payload);', is_error: false },
-      { line_number: line - 1, code: '    }', is_error: false },
-      { line_number: line, code: '    public function transmitPayload(array $data): bool {', is_error: false },
-      { line_number: line + 1, code: '        // CRITICAL RUNTIME ERROR:', is_error: false },
-      { line_number: line + 2, code: '        $response = wp_remote_post($this->endpoint . "/api/v1/telemetry", [', is_error: true },
-      { line_number: line + 3, code: '            "method" => "POST", "body" => json_encode($data)', is_error: false },
-      { line_number: line + 4, code: '        ]);', is_error: false },
-      { line_number: line + 5, code: '        return !is_wp_error($response);', is_error: false },
-      { line_number: line + 6, code: '    }', is_error: false },
-    ]);
-  };
-
   const [scanningLive, setScanningLive] = useState<boolean>(false);
 
   const handleScanLiveErrors = async (domainName?: string) => {
+    const targetDomain =
+      domainName ||
+      diagnosticTargets.find((t) => t.deep_diagnostics_enabled)?.domain_name ||
+      diagnosticTargets[0]?.domain_name ||
+      '';
+    if (!targetDomain) {
+      showToast('Add a website first before running a live diagnostic log scan.');
+      return;
+    }
     setScanningLive(true);
-    const targetDomain = domainName || (diagnosticTargets.find((t) => t.deep_diagnostics_enabled)?.domain_name || 'wp-pro-success.local');
     try {
       const res = await fetch(`${apiBase}/api/v1/diagnostics/errors`, {
         method: 'POST',
@@ -208,17 +198,17 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
       const data = await res.json();
       if (res.ok) {
         if (data.clean) {
-          showToast(`Live Diagnostic Scan: No active errors detected on ${targetDomain}.`);
+          showToast(data.message || `Live Diagnostic Scan: No active errors detected on ${targetDomain}.`);
         } else if (data.incident) {
           showToast(`Captured live error incident on ${targetDomain}!`);
           setSelectedIncident(data.incident);
         }
         onRefresh();
       } else {
-        alert(data.error || 'Failed to scan live errors');
+        showToast(data.error || 'Failed to scan live errors');
       }
     } catch {
-      alert('Error connecting to diagnostic log scanner');
+      showToast('Error connecting to diagnostic log scanner');
     } finally {
       setScanningLive(false);
     }
@@ -230,19 +220,23 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
     try {
       const res = await fetch(`${apiBase}/api/v1/diagnostics/errors`, {
         method: 'POST',
-        headers: getHeaders(),
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'auto_remediate',
           incident_id: selectedIncident.incident_id,
+          domain_name: selectedIncident.domain_name,
+          file: selectedIncident.file || '',
         }),
       });
       const data = await res.json();
       if (res.ok) {
         setRemediatedIncidents((prev) => ({ ...prev, [selectedIncident.incident_id]: true }));
-        showToast('Autonomous remediation patch applied successfully!');
+        showToast(data.message || 'Remediation action executed.');
+      } else {
+        showToast(data.error || 'Remediation failed');
       }
     } catch {
-      alert('Error applying remediation');
+      showToast('Error executing remediation');
     } finally {
       setIsRemediating(false);
     }
@@ -265,10 +259,17 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
     return matchesSearch && matchesSeverity && matchesDomain;
   });
 
-  const uniqueDomains = Array.from(new Set(errorDiagnostics.map((e) => e.domain_name))).filter(Boolean);
-  if (!uniqueDomains.includes('wp-pro-success.local')) {
-    uniqueDomains.push('wp-pro-success.local');
-  }
+  const uniqueDomains = Array.from(
+    new Set([
+      ...errorDiagnostics.map((e) => e.domain_name),
+      ...diagnosticTargets.map((t) => t.domain_name),
+    ])
+  ).filter(Boolean);
+
+  const incidentsWithLine = errorDiagnostics.filter((e) => e.file && (e.line ?? 0) > 0).length;
+  const lineCoveragePct = errorDiagnostics.length > 0 ? Math.round((incidentsWithLine / errorDiagnostics.length) * 100) : 0;
+  const activeAgentCount = diagnosticTargets.filter((t) => t.deep_diagnostics_enabled).length;
+  const criticalIncidentCount = errorDiagnostics.filter((e) => (e.severity || '').toLowerCase() === 'critical').length;
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -340,40 +341,40 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
             </div>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-extrabold text-white">100%</span>
+            <span className="text-2xl font-extrabold text-white">{errorDiagnostics.length > 0 ? `${lineCoveragePct}%` : '—'}</span>
             <span className="text-xs font-semibold text-cyan-400 flex items-center gap-1">
-              <Check className="w-3 h-3" /> Line-Level
+              <Check className="w-3 h-3" /> {incidentsWithLine} Mapped
             </span>
           </div>
-          <p className="text-[11px] text-slate-400">Pinpoints exact source file & line number</p>
+          <p className="text-[11px] text-slate-400">Incidents with exact source file & line number</p>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3 shadow-xl hover:border-slate-700/80 transition-all">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">AI Root Cause Confidence</span>
+            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Critical Incidents</span>
             <div className="w-9 h-9 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center text-purple-400 font-bold">
               <Sparkles className="w-4 h-4" />
             </div>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-extrabold text-white">98.2%</span>
-            <span className="text-xs font-semibold text-purple-400">High Precision</span>
+            <span className="text-2xl font-extrabold text-white">{criticalIncidentCount}</span>
+            <span className="text-xs font-semibold text-purple-400">{criticalIncidentCount === 0 ? 'All Clear' : 'Needs Review'}</span>
           </div>
-          <p className="text-[11px] text-slate-400">Grounded by stack trace & FIM telemetry</p>
+          <p className="text-[11px] text-slate-400">Fatal runtime errors captured from server logs</p>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3 shadow-xl hover:border-slate-700/80 transition-all">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Autonomous Remediation</span>
+            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Active Site Targets</span>
             <div className="w-9 h-9 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 font-bold">
               <ShieldCheck className="w-4 h-4" />
             </div>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-extrabold text-white">Active</span>
-            <span className="text-xs font-semibold text-emerald-400">1-Click Auto Fix</span>
+            <span className="text-2xl font-extrabold text-white">{activeAgentCount} / {diagnosticTargets.length}</span>
+            <span className="text-xs font-semibold text-emerald-400">{activeAgentCount > 0 ? 'Monitoring' : 'Standby'}</span>
           </div>
-          <p className="text-[11px] text-slate-400">Autonomous restart & patch recommendations</p>
+          <p className="text-[11px] text-slate-400">Sites enabled for deep log & FIM diagnostics</p>
         </div>
       </div>
 
@@ -884,30 +885,29 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
                       <span className="text-xs font-semibold text-purple-300 uppercase tracking-wider">Diagnostic Confidence Score</span>
                       <div className="flex items-center gap-2">
                         <span className="text-2xl font-extrabold text-white">
-                          {((selectedIncident.confidence_score || 0.98) * 100).toFixed(0)}%
+                          {selectedIncident.confidence_score ? `${(selectedIncident.confidence_score * 100).toFixed(0)}%` : 'N/A'}
                         </span>
                         <span className="text-xs text-emerald-400 font-bold bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                          CONFIRMED ROOT CAUSE
+                          LOG-VERIFIED
                         </span>
                       </div>
                     </div>
                     <div className="w-32 bg-slate-800 h-2 rounded-full overflow-hidden shrink-0">
                       <div
                         className="bg-gradient-to-r from-purple-500 to-indigo-500 h-full rounded-full"
-                        style={{ width: `${(selectedIncident.confidence_score || 0.98) * 100}%` }}
+                        style={{ width: `${(selectedIncident.confidence_score || 0) * 100}%` }}
                       ></div>
                     </div>
                   </div>
 
-                  {/* AI Root Cause Explanation */}
+                  {/* Root Cause Explanation */}
                   <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
                     <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-2">
                       <Sparkles className="w-4 h-4 text-purple-400" />
-                      <span>AI Root Cause Narrative</span>
+                      <span>Root Cause Summary</span>
                     </h4>
                     <p className="text-xs text-slate-200 leading-relaxed bg-slate-900/60 p-3.5 rounded-lg border border-slate-800/80">
-                      {selectedIncident.ai_root_cause ||
-                        "Plugin 'analytics' invoked `wp_remote_post()` before WordPress HTTP API was loaded during early initialization hook."}
+                      {selectedIncident.ai_root_cause || selectedIncident.message || 'No diagnostic summary recorded for this incident.'}
                     </p>
                   </div>
 
@@ -915,20 +915,18 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
                   <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2.5">
                     <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-2">
                       <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                      <span>Corroborating Telemetry Evidence</span>
+                      <span>Captured Log Evidence</span>
                     </h4>
                     <div className="space-y-2 text-xs font-mono">
+                      {selectedIncident.file ? (
+                        <div className="bg-slate-900/60 p-2.5 rounded-lg border border-slate-800 flex items-center gap-2.5 text-slate-300">
+                          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span>Source location: {selectedIncident.file}{selectedIncident.line ? `:${selectedIncident.line}` : ''}</span>
+                        </div>
+                      ) : null}
                       <div className="bg-slate-900/60 p-2.5 rounded-lg border border-slate-800 flex items-center gap-2.5 text-slate-300">
                         <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        <span>Stack trace frame #0 verified at line {selectedIncident.line || 33} in {selectedIncident.file}</span>
-                      </div>
-                      <div className="bg-slate-900/60 p-2.5 rounded-lg border border-slate-800 flex items-center gap-2.5 text-slate-300">
-                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        <span>FIM ring buffer log recorded file modification within last 24h</span>
-                      </div>
-                      <div className="bg-slate-900/60 p-2.5 rounded-lg border border-slate-800 flex items-center gap-2.5 text-slate-300">
-                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        <span>HTTP 500 error response logged in Nginx error.log with matching request_id</span>
+                        <span>Domain: {selectedIncident.domain_name} • Severity: {selectedIncident.severity}</span>
                       </div>
                     </div>
                   </div>
@@ -944,11 +942,10 @@ export const ErrorAnalysisTab: React.FC<ErrorAnalysisTabProps> = ({
                       <span>Recommended Remediation Steps</span>
                     </h4>
                     <div className="space-y-2">
-                      {(selectedIncident.remediation_steps || [
-                        'Wrap call in `plugins_loaded` hook',
-                        "Check if function exists using `function_exists('wp_remote_post')`",
-                        "Deactivate plugin 'analytics' v1.2",
-                      ]).map((step, idx) => (
+                      {(selectedIncident.remediation_steps && selectedIncident.remediation_steps.length > 0
+                        ? selectedIncident.remediation_steps
+                        : ['Inspect the offending file and line in File Manager', 'Review full Nginx and PHP-FPM error logs']
+                      ).map((step, idx) => (
                         <div key={idx} className="bg-slate-900/60 p-3 rounded-lg border border-slate-800 flex items-start gap-3 text-xs text-slate-200">
                           <span className="w-5 h-5 rounded-full bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 flex items-center justify-center font-bold text-[10px] shrink-0 mt-0.5">
                             {idx + 1}

@@ -69,3 +69,43 @@ func TestVHostAutomationEngine(t *testing.T) {
 		t.Errorf("VHost file was not removed during deprovision")
 	}
 }
+
+func TestLaravelEnvDatabaseSelection(t *testing.T) {
+	v := &VHostAutomationEngine{DryRun: true}
+
+	// 1. PostgreSQL
+	pgEnv := v.GenerateEnvConfig(models.Website{
+		DomainName: "api.test",
+		SiteType:   "laravel",
+		SiteTitle:  "API",
+		DBEngine:   "pgsql",
+		DBHost:     "127.0.0.1",
+		DBName:     "lrv_api",
+		DBUser:     "lrv_user",
+		DBPass:     "secret123",
+	})
+	if !strings.Contains(pgEnv, "DB_CONNECTION=pgsql") || !strings.Contains(pgEnv, "DB_PORT=5432") {
+		t.Fatalf("expected pgsql connection & port 5432 in .env, got:\n%s", pgEnv)
+	}
+
+	// 2. SQLite
+	sqliteEnv := v.GenerateEnvConfig(models.Website{
+		DomainName:   "lite.test",
+		DocumentRoot: "/var/www/html/lite.test",
+		SiteType:     "laravel",
+		DBEngine:     "sqlite",
+	})
+	if !strings.Contains(sqliteEnv, "DB_CONNECTION=sqlite") || !strings.Contains(sqliteEnv, "DB_DATABASE=/var/www/html/lite.test/database/database.sqlite") {
+		t.Fatalf("expected sqlite .env config, got:\n%s", sqliteEnv)
+	}
+
+	// 3. None
+	noneEnv := v.GenerateEnvConfig(models.Website{
+		DomainName: "stateless.test",
+		SiteType:   "laravel",
+		DBMode:     "none",
+	})
+	if !strings.Contains(noneEnv, "# DB_CONNECTION=mysql") {
+		t.Fatalf("expected commented DB_CONNECTION for none mode, got:\n%s", noneEnv)
+	}
+}

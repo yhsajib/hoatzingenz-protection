@@ -74,6 +74,13 @@ func (f *FIMWatcher) StartInotifyWatcher(eventCallback func(Event)) error {
 					return
 				}
 
+				if fsEvent.Op&fsnotify.Create != 0 {
+					if info, err := os.Stat(fsEvent.Name); err == nil && info.IsDir() {
+						_ = watcher.Add(fsEvent.Name)
+						continue
+					}
+				}
+
 				if fsEvent.Op&(fsnotify.Create|fsnotify.Write) != 0 {
 					ext := strings.ToLower(filepath.Ext(fsEvent.Name))
 					if f.execExts[ext] {
@@ -115,11 +122,33 @@ func (f *FIMWatcher) StartInotifyWatcher(eventCallback func(Event)) error {
 	return nil
 }
 
+// ScanUploadsSubdirs scans only upload/writable subdirectories inside a website DocumentRoot
+// so legitimate WordPress/Laravel core PHP files are NEVER falsely flagged or quarantined.
+func (f *FIMWatcher) ScanUploadsSubdirs(docRoot string) ([]Event, error) {
+	candidates := []string{
+		filepath.Join(docRoot, "wp-content", "uploads"),
+		filepath.Join(docRoot, "storage", "app", "public"),
+		filepath.Join(docRoot, "public", "uploads"),
+		filepath.Join(docRoot, "uploads"),
+	}
+	var allEvents []Event
+	for _, dir := range candidates {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			evts, err := f.ScanDirectory(dir)
+			if err == nil {
+				allEvents = append(allEvents, evts...)
+			}
+		}
+	}
+	return allEvents, nil
+}
+
+// ScanDirectory scans an untrusted upload/writable directory for executable script drops.
 func (f *FIMWatcher) ScanDirectory(rootPath string) ([]Event, error) {
 	var events []Event
 
 	err := filepath.Walk(rootPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil || info == nil || info.IsDir() {
 			return nil
 		}
 
@@ -133,7 +162,7 @@ func (f *FIMWatcher) ScanDirectory(rootPath string) ([]Event, error) {
 				Timestamp:   time.Now(),
 				FilePath:    path,
 				FileHash:    hashStr,
-				Message:     fmt.Sprintf("Executable file drop detected: %s", path),
+				Message:     fmt.Sprintf("Executable file drop detected in writable directory: %s", path),
 				Quarantined: false,
 			}
 
@@ -157,16 +186,36 @@ func (f *FIMWatcher) QuarantineFile(filePath string) (bool, error) {
 		return false, nil
 	}
 
-	_ = os.MkdirAll(f.quarantineDir, 0755)
-
-	destName := fmt.Sprintf("%d_%s.quarantine", time.Now().Unix(), filepath.Base(filePath))
-	destPath := filepath.Join(f.quarantineDir, destName)
-
-	_ = os.Chmod(filePath, 0000)
-	err := os.Rename(filePath, destPath)
-	if err != nil {
+	if err := os.MkdirAll(f.quarantineDir, 0700); err != nil {
 		return false, err
 	}
+
+	destName := fmt.Sprintf("%d_%s.quarantine", time.Now().UnixNano(), filepath.Base(filePath))
+	destPath := filepath.Join(f.quarantineDir, destName)
+
+	// Try fast atomic rename first; fall back to copy+remove across mount boundaries (EXDEV)
+	if err := os.Rename(filePath, destPath); err != nil {
+		in, openErr := os.Open(filePath)
+		if openErr != nil {
+			return false, openErr
+		}
+		out, createErr := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if createErr != nil {
+			in.Close()
+			return false, createErr
+		}
+		_, copyErr := io.Copy(out, in)
+		in.Close()
+		out.Close()
+		if copyErr != nil {
+			_ = os.Remove(destPath)
+			return false, copyErr
+		}
+		if rmErr := os.Remove(filePath); rmErr != nil {
+			return false, rmErr
+		}
+	}
+	_ = os.Chmod(destPath, 0000)
 
 	log.Printf("[QUARANTINE] Successfully quarantined malicious drop: %s -> %s", filePath, destPath)
 	return true, nil

@@ -27,7 +27,7 @@ import (
 
 var (
 	jwtSecretMu sync.RWMutex
-	jwtSecret   = []byte("hz_jwt_secret_key_protection_2026_super_secure")
+	jwtSecret   []byte
 )
 
 // InitJWTSecret initializes a persistent, cryptographically secure 256-bit JWT secret.
@@ -50,7 +50,7 @@ func InitJWTSecret(dbDir string) {
 			return
 		}
 
-		// 3. Generate 32 secure random bytes
+		// 3. Generate 32 secure random bytes and persist with 0600 permissions
 		buf := make([]byte, 32)
 		if _, err := rand.Read(buf); err == nil {
 			_ = os.WriteFile(keyFile, buf, 0600)
@@ -58,12 +58,66 @@ func InitJWTSecret(dbDir string) {
 			return
 		}
 	}
+
+	// 4. Ephemeral CSPRNG fallback (never a hardcoded constant)
+	buf := make([]byte, 32)
+	_, _ = rand.Read(buf)
+	jwtSecret = buf
 }
 
 func getJWTSecret() []byte {
 	jwtSecretMu.RLock()
+	sec := jwtSecret
+	jwtSecretMu.RUnlock()
+	if len(sec) >= 32 {
+		return sec
+	}
+	InitJWTSecret("")
+	jwtSecretMu.RLock()
 	defer jwtSecretMu.RUnlock()
 	return jwtSecret
+}
+
+// GenerateRandomHex generates nBytes of cryptographically secure random hex characters.
+func GenerateRandomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// GenerateSecurePassword generates a cryptographically strong password with upper, lower, digit, and symbol.
+func GenerateSecurePassword(length int) string {
+	if length < 16 {
+		length = 16
+	}
+	const (
+		upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		lower   = "abcdefghijkmnopqrstuvwxyz"
+		digits  = "23456789"
+		symbols = "!@#$%^&*-_=+"
+		all     = upper + lower + digits + symbols
+	)
+	out := make([]byte, length)
+	pick := func(set string) byte {
+		b := make([]byte, 1)
+		_, _ = rand.Read(b)
+		return set[int(b[0])%len(set)]
+	}
+	out[0] = pick(upper)
+	out[1] = pick(lower)
+	out[2] = pick(digits)
+	out[3] = pick(symbols)
+	for i := 4; i < length; i++ {
+		out[i] = pick(all)
+	}
+	// Fisher-Yates shuffle with crypto/rand
+	for i := length - 1; i > 0; i-- {
+		b := make([]byte, 1)
+		_, _ = rand.Read(b)
+		j := int(b[0]) % (i + 1)
+		out[i], out[j] = out[j], out[i]
+	}
+	return string(out)
 }
 
 type JWTClaims struct {
@@ -216,7 +270,8 @@ func ValidateTOTPCode(secret string, code string) bool {
 	}
 	now := time.Now()
 	for _, dt := range []time.Duration{-30 * time.Second, 0, 30 * time.Second} {
-		if GenerateTOTPCode(secret, now.Add(dt)) == code {
+		expected := GenerateTOTPCode(secret, now.Add(dt))
+		if len(expected) == 6 && subtle.ConstantTimeCompare([]byte(expected), []byte(code)) == 1 {
 			return true
 		}
 	}
@@ -276,6 +331,15 @@ func (m *LoginSecurityManager) RecordFailure(ip, username string) (bool, int) {
 	defer m.mu.Unlock()
 
 	now := time.Now()
+	// Evict stale records to bound memory usage
+	if len(m.records) > 1000 {
+		for k, r := range m.records {
+			if now.Sub(r.FirstFailAt) > m.window && !r.LockedUntil.After(now) {
+				delete(m.records, k)
+			}
+		}
+	}
+
 	locked := false
 	minRemaining := m.maxAttempts
 
@@ -315,16 +379,29 @@ func (m *LoginSecurityManager) RecordSuccess(ip, username string) {
 }
 
 func GetClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
+	remoteHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		remoteHost = host
 	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
+
+	// Only trust reverse-proxy headers when coming from local reverse proxy (loopback)
+	// or explicitly opted in via HZ_TRUST_PROXY=true.
+	parsed := net.ParseIP(remoteHost)
+	trustProxy := os.Getenv("HZ_TRUST_PROXY") == "true" || (parsed != nil && parsed.IsLoopback())
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			candidate := strings.TrimSpace(parts[0])
+			if net.ParseIP(candidate) != nil {
+				return candidate
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if net.ParseIP(xri) != nil {
+				return xri
+			}
+		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
+
+	return remoteHost
 }

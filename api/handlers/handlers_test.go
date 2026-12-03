@@ -13,6 +13,11 @@ import (
 )
 
 func TestAPIHandlersWithDBStore(t *testing.T) {
+	testAdminPass := "TestMasterPass#2026!"
+	testAgentKey := "hz_ak_test_agent_key_99887766"
+	t.Setenv("HZ_ADMIN_PASSWORD", testAdminPass)
+	t.Setenv("HZ_AGENT_API_KEY", testAgentKey)
+
 	dbPath := "./test_handlers.db"
 	defer os.Remove(dbPath)
 
@@ -48,7 +53,7 @@ func TestAPIHandlersWithDBStore(t *testing.T) {
 	// 2. Test Login (Success)
 	loginBody, _ := json.Marshal(models.AuthRequest{
 		Username: "admin",
-		Password: "admin123",
+		Password: testAdminPass,
 	})
 	req = httptest.NewRequest("POST", "/api/v1/auth/login", bytes.NewBuffer(loginBody))
 	rr = httptest.NewRecorder()
@@ -83,14 +88,24 @@ func TestAPIHandlersWithDBStore(t *testing.T) {
 		t.Errorf("Expected 200 OK for authenticated request, got %d", rr.Code)
 	}
 
-	// 5. Test Telemetry Endpoint with X-Agent-Key
+	// 5. Test Telemetry Endpoint with valid DB-stored X-Agent-Key
 	req = httptest.NewRequest("GET", "/api/v1/security/telemetry", nil)
-	req.Header.Set("X-Agent-Key", "hz_agent_secret_key_2026")
+	req.Header.Set("X-Agent-Key", testAgentKey)
 	rr = httptest.NewRecorder()
 	handler.ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Errorf("Expected 200 OK for agent key authenticated request, got %d", rr.Code)
+	}
+
+	// 5b. Verify legacy hardcoded backdoor key is strictly rejected
+	req = httptest.NewRequest("GET", "/api/v1/security/telemetry", nil)
+	req.Header.Set("X-Agent-Key", "hz_agent_secret_key_2026")
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("Expected 401 Unauthorized for legacy hardcoded key, got %d", rr.Code)
 	}
 
 	// Insert a test website directly so activation/deactivation can be tested

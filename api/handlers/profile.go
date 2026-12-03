@@ -87,6 +87,10 @@ func (h *APIHandler) HandleProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.Unmarshal([]byte(raw), &profile)
 
+		apiKeyPrefix := ""
+		if h.DBStore != nil {
+			apiKeyPrefix = h.DBStore.GetPrimaryAPIKeyPrefix()
+		}
 		resp := map[string]interface{}{
 			"account": map[string]interface{}{
 				"id":                 user.ID,
@@ -95,8 +99,9 @@ func (h *APIHandler) HandleProfile(w http.ResponseWriter, r *http.Request) {
 				"two_factor_enabled": user.TwoFactorEnabled,
 				"created_at":         user.CreatedAt,
 			},
-			"profile":     profile,
-			"server_time": time.Now().Format(time.RFC3339),
+			"profile":        profile,
+			"api_key_prefix": apiKeyPrefix,
+			"server_time":    time.Now().Format(time.RFC3339),
 		}
 		if !updatedAt.IsZero() {
 			resp["updated_at"] = updatedAt
@@ -206,4 +211,40 @@ func (h *APIHandler) HandleProfilePassword(w http.ResponseWriter, r *http.Reques
 		TargetPath: "/api/v1/profile/password",
 	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "Password updated"})
+}
+
+// HandleRotateAPIKey rotates the host agent API key and returns the new key once.
+func (h *APIHandler) HandleRotateAPIKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	user, code, msg := h.currentUser(r)
+	if user == nil {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	role := strings.ToLower(user.Role)
+	if role != "admin" && role != "superadmin" && role != "owner" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only administrators can rotate the agent API key"})
+		return
+	}
+	newKey, err := h.DBStore.RotateAgentAPIKey()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to rotate API key: " + err.Error()})
+		return
+	}
+	h.DBStore.RecordSecurityEvent(models.SecurityEvent{
+		EventType:  "AGENT_API_KEY_ROTATED",
+		Severity:   "warning",
+		Source:     "auth-guard",
+		Payload:    fmt.Sprintf("Administrator '%s' rotated the host agent API key from IP %s", user.Username, services.GetClientIP(r)),
+		TargetPath: "/api/v1/profile/api-key/rotate",
+	})
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":         "success",
+		"api_key":        newKey,
+		"api_key_prefix": newKey[:12],
+		"message":        "Agent API key rotated. Update /etc/diagnostic-agent/config.yaml and restart hoatzingenz-agent.",
+	})
 }
