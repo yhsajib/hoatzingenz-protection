@@ -752,7 +752,9 @@ export default function App() {
   const [mailDomains, setMailDomains] = useState<any[]>([]);
   const [mailboxes, setMailboxes] = useState<any[]>([]);
   const [webmailUrl, setWebmailUrl] = useState<string>('');
-  const [mailServices, setMailServices] = useState<{ postfix: string; dovecot: string }>({ postfix: 'active', dovecot: 'active' });
+  const [mailServices, setMailServices] = useState<{ postfix: string; dovecot: string; opendkim?: string }>({ postfix: 'inactive', dovecot: 'inactive', opendkim: 'inactive' });
+  const [mailStack, setMailStack] = useState<any>(null);
+  const [mailServerIP, setMailServerIP] = useState<string>('');
   const [showAddMailDomainModal, setShowAddMailDomainModal] = useState<boolean>(false);
   const [showAddMailboxModal, setShowAddMailboxModal] = useState<boolean>(false);
   const [showDnsRecordsModal, setShowDnsRecordsModal] = useState<boolean>(false);
@@ -1391,6 +1393,8 @@ export default function App() {
         if (Array.isArray(emailRes.mailboxes)) setMailboxes(emailRes.mailboxes);
         if (typeof emailRes.webmail_url === 'string') setWebmailUrl(emailRes.webmail_url);
         if (emailRes.services) setMailServices(emailRes.services);
+        if (emailRes.stack) setMailStack(emailRes.stack);
+        if (typeof emailRes.server_ip === 'string') setMailServerIP(emailRes.server_ip);
       }
     } catch (e) {
       console.error('Fetch error:', e);
@@ -5825,6 +5829,8 @@ export default function App() {
               mailboxes={mailboxes}
               webmailUrl={webmailUrl}
               mailServices={mailServices}
+              mailStack={mailStack}
+              mailServerIP={mailServerIP}
               onRefresh={fetchData}
               getHeaders={getHeaders}
               apiBase={API_BASE}

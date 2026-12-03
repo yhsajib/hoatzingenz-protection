@@ -16,12 +16,14 @@ echo -e "${CYAN}  HoatzinGenz Protection Server & Security Suite — VPS Install
 echo -e "${CYAN}===================================================================${NC}"
 
 if [ "${EUID}" -ne 0 ]; then
-  echo -e "${RED}[ERROR] This script must be run as root. Run: sudo ./install.sh [--domain hpanel.hoatzinlabs.com] [--email admin@hoatzinlabs.com]${NC}"
+  echo -e "${RED}[ERROR] This script must be run as root. Run: sudo ./install.sh [--domain hpanel.hoatzinlabs.com] [--email admin@hoatzinlabs.com] [--mail-domain mail.hoatzinlabs.com]${NC}"
   exit 1
 fi
 
 PANEL_DOMAIN="${PANEL_DOMAIN:-}"
 CERTBOT_EMAIL="${CERTBOT_EMAIL:-}"
+MAIL_DOMAIN="${MAIL_DOMAIN:-}"
+ENABLE_MAIL="${ENABLE_MAIL:-false}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,25 +35,56 @@ while [[ $# -gt 0 ]]; do
       CERTBOT_EMAIL="${2:-}"
       shift 2
       ;;
+    --mail-domain|-m)
+      MAIL_DOMAIN="${2:-}"
+      ENABLE_MAIL=true
+      shift 2
+      ;;
+    --enable-mail)
+      ENABLE_MAIL=true
+      shift 1
+      ;;
     --help|-h)
-      echo "Usage: sudo ./install.sh [--domain hpanel.hoatzinlabs.com] [--email admin@hoatzinlabs.com]"
+      echo "Usage: sudo ./install.sh [--domain hpanel.hoatzinlabs.com] [--email admin@hoatzinlabs.com] [--mail-domain mail.hoatzinlabs.com | --enable-mail]"
       exit 0
       ;;
     *)
       echo -e "${RED}[ERROR] Unknown argument: $1${NC}"
-      echo "Usage: sudo ./install.sh [--domain hpanel.hoatzinlabs.com] [--email admin@hoatzinlabs.com]"
+      echo "Usage: sudo ./install.sh [--domain hpanel.hoatzinlabs.com] [--email admin@hoatzinlabs.com] [--mail-domain mail.hoatzinlabs.com | --enable-mail]"
       exit 1
       ;;
   esac
 done
 
+DOMAIN_REGEX='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'
+
 if [ -n "$PANEL_DOMAIN" ]; then
   PANEL_DOMAIN=$(echo "$PANEL_DOMAIN" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#:.*$##')
-  if ! [[ "$PANEL_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+  if ! [[ "$PANEL_DOMAIN" =~ $DOMAIN_REGEX ]]; then
     echo -e "${RED}[ERROR] Invalid --domain value: ${PANEL_DOMAIN}${NC}"
     exit 1
   fi
   echo -e "${CYAN}[INFO] Custom Panel Domain requested: ${PANEL_DOMAIN}${NC}"
+fi
+
+if [ "$ENABLE_MAIL" = true ] && [ -z "$MAIL_DOMAIN" ]; then
+  if [ -n "$PANEL_DOMAIN" ]; then
+    # Derive mail.<base-domain> from panel domain (e.g. hpanel.hoatzinlabs.com -> mail.hoatzinlabs.com)
+    BASE_MAIL_DOMAIN=$(echo "$PANEL_DOMAIN" | awk -F. '{if (NF>=3) {for (i=2;i<=NF;i++) printf "%s%s",$i,(i<NF?".":"")} else print $0}')
+    MAIL_DOMAIN="mail.${BASE_MAIL_DOMAIN}"
+  else
+    MAIL_DOMAIN="mail.$(hostname -d 2>/dev/null || hostname -f)"
+  fi
+fi
+
+if [ -n "$MAIL_DOMAIN" ]; then
+  MAIL_DOMAIN=$(echo "$MAIL_DOMAIN" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#:.*$##')
+  if ! [[ "$MAIL_DOMAIN" =~ $DOMAIN_REGEX ]]; then
+    echo -e "${RED}[ERROR] Invalid --mail-domain value: ${MAIL_DOMAIN}${NC}"
+    exit 1
+  fi
+  ENABLE_MAIL=true
+  echo -e "${CYAN}[INFO] Automated Mail Server (Postfix + Dovecot + OpenDKIM) requested for: ${MAIL_DOMAIN}${NC}"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -342,6 +375,21 @@ if command -v ufw &>/dev/null; then
   ufw --force enable >/dev/null 2>&1 || true
 fi
 
+# Optional Automated Mail Server Provisioning (Postfix + Dovecot + OpenDKIM + TLS + UFW + Fail2Ban)
+MAIL_STACK_READY=false
+if [ "$ENABLE_MAIL" = true ] && [ -n "$MAIL_DOMAIN" ]; then
+  echo -e "\n${GREEN}[MAIL] Running Automated Postfix + Dovecot + OpenDKIM Setup for ${MAIL_DOMAIN}...${NC}"
+  MAIL_CMD_ARGS=(-db "$DATA_DIR/controlpanel.db" -setup-mail "$MAIL_DOMAIN")
+  if [ -n "$CERTBOT_EMAIL" ]; then
+    MAIL_CMD_ARGS+=(-mail-email "$CERTBOT_EMAIL")
+  fi
+  if "$INSTALL_DIR/bin/server" "${MAIL_CMD_ARGS[@]}"; then
+    MAIL_STACK_READY=true
+  else
+    echo -e "${YELLOW}[WARN] Automated mail setup encountered an error. You can retry inside the Control Panel UI -> Email -> Auto-Setup Mail Server.${NC}"
+  fi
+fi
+
 echo -e "\n${CYAN}===================================================================${NC}"
 echo -e "${GREEN}  HoatzinGenz Protection Suite successfully installed & running!   ${NC}"
 echo -e "${CYAN}===================================================================${NC}"
@@ -351,6 +399,10 @@ elif [ -n "$PANEL_DOMAIN" ]; then
   echo -e " Panel Access URL:        ${YELLOW}http://${PANEL_DOMAIN}${NC} (or http://${SERVER_IP}:8080 until SSL is issued)"
 else
   echo -e " Panel Access URL:        ${YELLOW}http://${SERVER_IP}:8080${NC}"
+fi
+if [ "$MAIL_STACK_READY" = true ]; then
+  echo -e " Mail Server Hostname:    ${GREEN}${MAIL_DOMAIN}${NC} (Postfix + Dovecot + OpenDKIM online)"
+  echo -e " Mail Ports Open:         ${CYAN}SMTP 25/465/587, IMAP 143/993, POP3 995${NC}"
 fi
 echo -e " Master Username:         ${GREEN}admin${NC}"
 if [ "$FIRST_INSTALL" = true ] && [ -n "$INITIAL_ADMIN_PASS" ]; then

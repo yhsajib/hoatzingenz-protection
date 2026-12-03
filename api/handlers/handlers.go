@@ -32,7 +32,8 @@ type APIHandler struct {
 	Store       *services.MemoryStore
 	DBStore     *services.DBStore
 	VHostEngine *services.VHostAutomationEngine
-	ListenPort  string
+	ListenPort   string
+	MailManager  *services.MailServerManager
 	pending2FAMu sync.Mutex
 	pending2FA   map[string]string
 }
@@ -42,6 +43,7 @@ func NewAPIHandler(store *services.MemoryStore, dbStore *services.DBStore, vhost
 		Store:       store,
 		DBStore:     dbStore,
 		VHostEngine: vhostEngine,
+		MailManager: services.NewMailServerManager(),
 		ListenPort:  "8080",
 		pending2FA:  make(map[string]string),
 	}
@@ -2060,6 +2062,10 @@ func (h *APIHandler) HandleErrorDiagnostics(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
+	if h.MailManager == nil {
+		h.MailManager = services.NewMailServerManager()
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		var domains []models.MailDomain
@@ -2072,42 +2078,67 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			mailboxes = h.Store.GetMailboxes()
 		}
 
-		postfixStatus := "inactive"
-		if out, err := exec.Command("systemctl", "is-active", "postfix").Output(); err == nil && strings.TrimSpace(string(out)) == "active" {
-			postfixStatus = "active"
-		}
+		stack := h.MailManager.GetStatus()
+		serverIP := getDetectedServerIP()
 
-		dovecotStatus := "inactive"
-		if out, err := exec.Command("systemctl", "is-active", "dovecot").Output(); err == nil && strings.TrimSpace(string(out)) == "active" {
-			dovecotStatus = "active"
+		// Enrich mailboxes with real disk usage
+		enriched := make([]map[string]interface{}, 0, len(mailboxes))
+		for _, mb := range mailboxes {
+			parts := strings.Split(mb.Address, "@")
+			usedMB := 0.0
+			if len(parts) == 2 {
+				usedMB = services.GetMailboxUsageMB(parts[1], parts[0])
+			}
+			enriched = append(enriched, map[string]interface{}{
+				"id":         mb.ID,
+				"domain_id":  mb.DomainID,
+				"local_part": mb.LocalPart,
+				"address":    mb.Address,
+				"quota_mb":   mb.QuotaMB,
+				"used_mb":    fmt.Sprintf("%.1f", usedMB),
+				"active":     mb.Active,
+				"created_at": mb.CreatedAt,
+			})
 		}
 
 		webmailURL := ""
-		if len(domains) > 0 {
+		cfg := h.MailManager.LoadConfig()
+		if cfg.WebmailURL != "" {
+			webmailURL = cfg.WebmailURL
+		} else if len(domains) > 0 {
 			webmailURL = fmt.Sprintf("https://webmail.%s", domains[0].Name)
 		}
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"domains":     domains,
-			"mailboxes":   mailboxes,
+			"mailboxes":   enriched,
 			"webmail_url": webmailURL,
+			"server_ip":   serverIP,
+			"stack":       stack,
 			"services": map[string]string{
-				"postfix": postfixStatus,
-				"dovecot": dovecotStatus,
+				"postfix":  stack.Postfix,
+				"dovecot":  stack.Dovecot,
+				"opendkim": stack.OpenDKIM,
 			},
 		})
 
 	case http.MethodPost:
 		var req struct {
-			Action    string `json:"action"`
-			Domain    string `json:"domain"`
-			DomainID  int64  `json:"domain_id"`
-			LocalPart string `json:"local_part"`
-			Password  string `json:"password"`
-			QuotaMB   int64  `json:"quota_mb"`
-			MailboxID int64  `json:"mailbox_id"`
+			Action       string `json:"action"`
+			Domain       string `json:"domain"`
+			DomainID     int64  `json:"domain_id"`
+			LocalPart    string `json:"local_part"`
+			Address      string `json:"address"`
+			Password     string `json:"password"`
+			QuotaMB      int64  `json:"quota_mb"`
+			MailboxID    int64  `json:"mailbox_id"`
+			MailHostname string `json:"mail_hostname"`
+			AdminEmail   string `json:"admin_email"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
+			return
+		}
 
 		domain := strings.ToLower(strings.TrimSpace(req.Domain))
 		action := strings.ToLower(strings.TrimSpace(req.Action))
@@ -2118,6 +2149,79 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 		}
 
 		switch action {
+		case "setup_stack":
+			mailHostname := strings.ToLower(strings.TrimSpace(req.MailHostname))
+			if mailHostname == "" && domain != "" {
+				if strings.HasPrefix(domain, "mail.") {
+					mailHostname = domain
+				} else {
+					mailHostname = "mail." + domain
+				}
+			}
+			var existingDomains []string
+			if h.DBStore != nil {
+				for _, d := range h.DBStore.GetMailDomains() {
+					existingDomains = append(existingDomains, d.Name)
+				}
+			} else if h.Store != nil {
+				for _, d := range h.Store.GetMailDomains() {
+					existingDomains = append(existingDomains, d.Name)
+				}
+			}
+
+			result, err := h.MailManager.SetupMailStack(mailHostname, strings.TrimSpace(req.AdminEmail), existingDomains)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Mail server setup failed: " + err.Error()})
+				return
+			}
+
+			// Ensure base domain is registered in DB so user can immediately create mailboxes
+			baseDomain := result.Status.BaseDomain
+			if baseDomain != "" && services.ValidDomain(baseDomain) {
+				found := false
+				for _, d := range existingDomains {
+					if strings.EqualFold(d, baseDomain) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					if h.DBStore != nil {
+						_, _ = h.DBStore.AddMailDomain(baseDomain)
+					} else if h.Store != nil {
+						_, _ = h.Store.AddMailDomain(baseDomain)
+					}
+				}
+			}
+
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": fmt.Sprintf("Postfix, Dovecot & OpenDKIM automated setup completed for %s!", result.MailHostname),
+				"result":  result,
+			})
+
+		case "issue_mail_tls":
+			msg, err := h.MailManager.IssueMailTLS(req.MailHostname, req.AdminEmail)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": msg,
+				"stack":   h.MailManager.GetStatus(),
+			})
+
+		case "restart_services":
+			for _, svc := range []string{"opendkim", "dovecot", "postfix"} {
+				_ = exec.Command("systemctl", "restart", svc).Run()
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": "Reloaded Postfix, Dovecot & OpenDKIM services",
+				"stack":   h.MailManager.GetStatus(),
+			})
+
 		case "create_domain":
 			if !services.ValidDomain(domain) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain is required"})
@@ -2136,18 +2240,23 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			vhostDir := filepath.Join("/var/mail/vhosts", domain)
-			_ = os.MkdirAll(vhostDir, 0750)
+			syncWarn := ""
+			if err := h.MailManager.SyncDomain(domain); err != nil {
+				syncWarn = err.Error()
+			}
+			dnsCheck := h.MailManager.VerifyDomainDNS(domain, getDetectedServerIP())
 
 			writeJSON(w, http.StatusCreated, map[string]interface{}{
 				"status":  "success",
-				"message": "Mail domain " + domain + " configured successfully!",
+				"message": "Mail domain " + domain + " configured with Postfix & OpenDKIM!",
+				"warning": syncWarn,
 				"domain":  md,
+				"dns":     dnsCheck,
 				"dns_records": map[string]string{
-					"spf":   "v=spf1 mx a ~all",
-					"dmarc": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain,
-					"mx":    "10 mail." + domain,
-					"dkim":  readDomainDKIM(domain),
+					"spf":   dnsCheck.SPFExpected,
+					"dmarc": dnsCheck.DMARCExpected,
+					"mx":    dnsCheck.MXExpected,
+					"dkim":  dnsCheck.DKIMValue,
 				},
 			})
 
@@ -2156,6 +2265,24 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain_id is required"})
 				return
 			}
+			domainName := domain
+			if domainName == "" {
+				var all []models.MailDomain
+				if h.DBStore != nil {
+					all = h.DBStore.GetMailDomains()
+				} else if h.Store != nil {
+					all = h.Store.GetMailDomains()
+				}
+				for _, d := range all {
+					if d.ID == req.DomainID {
+						domainName = d.Name
+						break
+					}
+				}
+			}
+			if domainName != "" {
+				_ = h.MailManager.RemoveDomain(domainName)
+			}
 			if h.DBStore != nil {
 				_ = h.DBStore.DeleteMailDomain(req.DomainID)
 			} else if h.Store != nil {
@@ -2163,13 +2290,17 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"status":  "success",
-				"message": "Mail domain deleted successfully",
+				"message": "Mail domain removed from Postfix, Dovecot, and database",
 			})
 
 		case "create_mailbox":
 			localPart := strings.ToLower(strings.TrimSpace(req.LocalPart))
 			if !services.ValidDomain(domain) || !validMailLocalRe.MatchString(localPart) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain and local_part are required"})
+				return
+			}
+			if len(req.Password) > 0 && len(req.Password) < 6 {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "mailbox password must be at least 6 characters"})
 				return
 			}
 			req.LocalPart = localPart
@@ -2198,6 +2329,7 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 							domainID = md.ID
 						}
 					}
+					_ = h.MailManager.SyncDomain(domain)
 				}
 			}
 
@@ -2221,39 +2353,65 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			maildir := filepath.Join("/var/mail/vhosts", domain, req.LocalPart)
-			_ = os.MkdirAll(maildir, 0750)
-
-			if req.Password != "" {
-				if doveadmBin, err := exec.LookPath("doveadm"); err == nil {
-					cmd := exec.Command(doveadmBin, "pw", "-s", "SHA512-CRYPT")
-					cmd.Stdin = strings.NewReader(req.Password + "\n" + req.Password + "\n")
-					if hashOut, err := cmd.Output(); err == nil {
-						pwHash := strings.TrimSpace(string(hashOut))
-						if pwHash != "" {
-							_ = os.MkdirAll("/etc/dovecot", 0755)
-							f, fErr := os.OpenFile("/etc/dovecot/users", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
-							if fErr == nil {
-								_, _ = fmt.Fprintf(f, "%s:%s\n", address, pwHash)
-								f.Close()
-							}
-						}
-					}
-				}
+			syncWarn := ""
+			if err := h.MailManager.SyncMailbox(domain, req.LocalPart, req.Password, quota); err != nil {
+				syncWarn = err.Error()
 			}
 
 			writeJSON(w, http.StatusCreated, map[string]interface{}{
 				"status":  "success",
-				"message": "Mailbox " + address + " created successfully!",
+				"message": "Mailbox " + address + " provisioned in Postfix & Dovecot!",
+				"warning": syncWarn,
 				"mailbox": mb,
 				"address": address,
-				"maildir": maildir,
+				"maildir": filepath.Join(services.MailVHostsRoot, domain, req.LocalPart),
+			})
+
+		case "update_mailbox_password":
+			addr := strings.ToLower(strings.TrimSpace(req.Address))
+			if addr == "" || !strings.Contains(addr, "@") {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid email address is required"})
+				return
+			}
+			if len(req.Password) < 6 {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "new password must be at least 6 characters"})
+				return
+			}
+			quota := req.QuotaMB
+			if quota <= 0 {
+				quota = 2048
+			}
+			if err := h.MailManager.UpdateMailboxPassword(addr, req.Password, quota); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to update mailbox password: " + err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": "Password updated in Dovecot for " + addr,
 			})
 
 		case "delete_mailbox":
 			if req.MailboxID <= 0 {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mailbox_id is required"})
 				return
+			}
+			addr := strings.ToLower(strings.TrimSpace(req.Address))
+			if addr == "" {
+				var all []models.Mailbox
+				if h.DBStore != nil {
+					all = h.DBStore.GetMailboxes()
+				} else if h.Store != nil {
+					all = h.Store.GetMailboxes()
+				}
+				for _, mb := range all {
+					if mb.ID == req.MailboxID {
+						addr = mb.Address
+						break
+					}
+				}
+			}
+			if addr != "" {
+				_ = h.MailManager.RemoveMailbox(addr)
 			}
 			if h.DBStore != nil {
 				_ = h.DBStore.DeleteMailbox(req.MailboxID)
@@ -2262,7 +2420,7 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"status":  "success",
-				"message": "Mailbox deleted successfully",
+				"message": "Mailbox removed from Postfix, Dovecot, and database",
 			})
 
 		case "get_dns_records":
@@ -2270,13 +2428,15 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid domain is required"})
 				return
 			}
+			dnsCheck := h.MailManager.VerifyDomainDNS(domain, getDetectedServerIP())
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"domain": domain,
+				"dns":    dnsCheck,
 				"dns_records": map[string]string{
-					"spf":   "v=spf1 mx a ~all",
-					"dmarc": "v=DMARC1; p=quarantine; rua=mailto:postmaster@" + domain,
-					"mx":    "10 mail." + domain,
-					"dkim":  readDomainDKIM(domain),
+					"spf":   dnsCheck.SPFExpected,
+					"dmarc": dnsCheck.DMARCExpected,
+					"mx":    dnsCheck.MXExpected,
+					"dkim":  dnsCheck.DKIMValue,
 				},
 			})
 

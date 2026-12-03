@@ -31,10 +31,13 @@ Connect to your VPS via SSH as `root`, place the repository in `/opt/hoatzingenz
 ```bash
 cd /opt/hoatzingenz-protection
 chmod +x install.sh
-sudo ./install.sh --domain hpanel.hoatzinlabs.com --email admin@hoatzinlabs.com
+sudo ./install.sh \
+  --domain hpanel.hoatzinlabs.com \
+  --mail-domain mail.hoatzinlabs.com \
+  --email admin@hoatzinlabs.com
 ```
 
-*(You can also run `sudo ./install.sh` without `--domain` and configure the domain later under **Profile → Panel Domain**.)*
+*(Omit `--mail-domain` if you don't need an email server yet — you can also click **Auto-Setup Mail Server** inside the UI **Email** tab anytime later.)*
 
 ### What `install.sh` Does Automatically
 1. Installs core production packages (`nginx`, `mariadb-server`, `php-fpm` + PHP extensions, `certbot`, `python3-certbot-nginx`, `sqlite3`, `ufw`, `fail2ban`, `redis-tools`, `rsync`, `unzip`, `zip`, `ssl-cert`).

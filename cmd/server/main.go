@@ -44,6 +44,8 @@ func main() {
 	nginxAvail := flag.String("nginx-avail", "/etc/nginx/sites-available", "Nginx sites-available directory")
 	nginxEnabled := flag.String("nginx-enabled", "/etc/nginx/sites-enabled", "Nginx sites-enabled directory")
 	fpmPool := flag.String("fpm-pool", detectDefaultFPMPoolDir(), "PHP FPM pool directory")
+	setupMailHost := flag.String("setup-mail", "", "Run one-shot automated Postfix/Dovecot/OpenDKIM setup for this mail hostname (e.g. mail.hoatzinlabs.com) and exit")
+	mailAdminEmail := flag.String("mail-email", "", "Admin email for Let's Encrypt mail TLS certificate notices")
 	flag.Parse()
 
 	log.Println("===================================================================")
@@ -69,6 +71,42 @@ func main() {
 	}
 	log.Printf("[INFO] SQLite Database initialized at %s", actualDBPath)
 	defer dbStore.Close()
+
+	// One-shot automated mail server provisioning mode (invoked by install.sh --mail-domain or CLI)
+	if strings.TrimSpace(*setupMailHost) != "" {
+		mailMgr := services.NewMailServerManager()
+		var existing []string
+		for _, d := range dbStore.GetMailDomains() {
+			existing = append(existing, d.Name)
+		}
+		res, err := mailMgr.SetupMailStack(strings.TrimSpace(*setupMailHost), strings.TrimSpace(*mailAdminEmail), existing)
+		if err != nil {
+			log.Fatalf("[FATAL] Automated mail server setup failed: %v", err)
+		}
+		baseDomain := res.Status.BaseDomain
+		if baseDomain != "" && services.ValidDomain(baseDomain) {
+			found := false
+			for _, d := range existing {
+				if strings.EqualFold(d, baseDomain) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				_, _ = dbStore.AddMailDomain(baseDomain)
+			}
+		}
+		for _, step := range res.Steps {
+			fmt.Printf("  [OK] %s\n", step)
+		}
+		for _, warn := range res.Warnings {
+			fmt.Printf("  [WARN] %s\n", warn)
+		}
+		if dkimVal, ok := services.ReadCleanDKIMRecord(baseDomain); ok {
+			fmt.Printf("\n  [DKIM TXT] Host: default._domainkey.%s\n  [DKIM TXT] Value: %s\n", baseDomain, dkimVal)
+		}
+		return
+	}
 
 	memStore := services.NewMemoryStore()
 	vhostEngine := services.NewVHostAutomationEngine(*nginxAvail, *nginxEnabled, *fpmPool)
