@@ -42,12 +42,14 @@ func NewVHostAutomationEngine(nginxAvailable, nginxEnabled, fpmPool string) *VHo
 		dryRun = true
 	}
 
-	return &VHostAutomationEngine{
+	eng := &VHostAutomationEngine{
 		NginxAvailableDir: nginxAvailable,
 		NginxEnabledDir:   nginxEnabled,
 		FPMPoolDir:        fpmPool,
 		DryRun:            dryRun,
 	}
+	go eng.EnsureDefaultCatchAll()
+	return eng
 }
 
 const nginxWordPressTemplate = `server {
@@ -250,6 +252,8 @@ func (v *VHostAutomationEngine) ProvisionWebsite(site models.Website) error {
 			_ = exec.Command("systemctl", "reload", "php"+site.PHPVersion+"-fpm").Run()
 		}
 	}
+
+	v.EnsureDefaultCatchAll()
 
 	cmdTest := exec.Command("nginx", "-t")
 	if err := cmdTest.Run(); err == nil {

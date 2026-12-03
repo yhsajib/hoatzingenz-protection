@@ -239,10 +239,25 @@ type User struct {
 	ID               int64     `json:"id"`
 	Username         string    `json:"username"`
 	PasswordHash     string    `json:"-"`
-	Role             string    `json:"role"` // admin, operator, viewer
+	Role             string    `json:"role"` // admin, operator, developer, viewer
 	TwoFactorEnabled bool      `json:"two_factor_enabled"`
 	TwoFactorSecret  string    `json:"-"`
 	CreatedAt        time.Time `json:"created_at"`
+}
+
+// TeamInvitation represents a pending or completed invite link for a new panel user
+type TeamInvitation struct {
+	ID         int64     `json:"id"`
+	TokenHash  string    `json:"-"`
+	Name       string    `json:"name"`
+	Username   string    `json:"username"`
+	Email      string    `json:"email"`
+	Role       string    `json:"role"`
+	InvitedBy  string    `json:"invited_by"`
+	Status     string    `json:"status"` // pending, accepted, revoked, expired
+	ExpiresAt  time.Time `json:"expires_at"`
+	AcceptedAt time.Time `json:"accepted_at,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // AuthRequest handles login payload

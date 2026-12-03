@@ -66,16 +66,32 @@ export interface ServiceStatus {
 }
 
 export interface TeamMember {
-  id: string;
+  id: string | number;
   name: string;
   email: string;
   username: string;
-  role: 'Owner' | 'Admin' | 'Developer' | 'Viewer';
+  role: string;
+  raw_role?: string;
   permissions: string[];
   two_factor_enabled: boolean;
   status: 'active' | 'invited' | 'disabled';
   last_login: string;
-  avatar: string;
+  avatar?: string;
+}
+
+export interface TeamInvitation {
+  id: number;
+  name: string;
+  username: string;
+  email: string;
+  role: string;
+  raw_role: string;
+  permissions: string[];
+  invited_by: string;
+  status: 'invited' | 'expired' | 'accepted' | 'revoked';
+  raw_status?: string;
+  expires_at: string;
+  created_at: string;
 }
 
 export interface ActiveSession {

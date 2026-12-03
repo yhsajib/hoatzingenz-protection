@@ -149,6 +149,8 @@ func main() {
 	// Public endpoints
 	mux.HandleFunc("/api/v1/health", apiHandler.HealthCheck)
 	mux.HandleFunc("/api/v1/auth/login", apiHandler.HandleLogin)
+	mux.HandleFunc("/api/v1/team/invite/verify", apiHandler.HandleTeamInviteVerify)
+	mux.HandleFunc("/api/v1/team/invite/accept", apiHandler.HandleTeamInviteAccept)
 
 	// Auth & Session endpoints
 	mux.HandleFunc("/api/v1/auth/verify", apiHandler.AuthMiddleware(apiHandler.HandleVerifyAuth))
@@ -165,7 +167,10 @@ func main() {
 	mux.HandleFunc("/api/v1/profile/password", apiHandler.AuthMiddleware(apiHandler.HandleProfilePassword))
 	mux.HandleFunc("/api/v1/profile/api-key/rotate", apiHandler.AuthMiddleware(apiHandler.HandleRotateAPIKey))
 	mux.HandleFunc("/api/v1/team/members", apiHandler.AuthMiddleware(apiHandler.HandleTeamMembers))
+	mux.HandleFunc("/api/v1/team/create", apiHandler.AuthMiddleware(apiHandler.HandleTeamCreate))
 	mux.HandleFunc("/api/v1/team/invite", apiHandler.AuthMiddleware(apiHandler.HandleTeamInvite))
+	mux.HandleFunc("/api/v1/team/invitations", apiHandler.AuthMiddleware(apiHandler.HandleTeamInvitations))
+	mux.HandleFunc("/api/v1/team/invitations/resend", apiHandler.AuthMiddleware(apiHandler.HandleTeamInvitationResend))
 
 	// Dashboard & System endpoints
 	mux.HandleFunc("/api/v1/stats", apiHandler.AuthMiddleware(apiHandler.DashboardStats))

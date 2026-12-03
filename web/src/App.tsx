@@ -10,6 +10,8 @@ import {
   fetchWebsiteSecurity, saveWebsiteSecurity,
 } from './services/api';
 import { AuthGate } from './components/common/AuthGate';
+import { TeamInviteModal, TeamCreateMode } from './components/TeamInviteModal';
+import { AcceptInvitePage } from './components/AcceptInvitePage';
 import { EmailWebmailTab } from './components/EmailWebmailTab';
 import { PanelDomainTab } from './components/PanelDomainTab';
 import { ErrorAnalysisTab } from './components/ErrorAnalysisTab';
@@ -1470,6 +1472,8 @@ export default function App() {
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inviteName, setInviteName] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteMode, setInviteMode] = useState<TeamCreateMode>('password');
+  const [teamInvitations, setTeamInvitations] = useState<any[]>([]);
   const [inviteRole, setInviteRole] = useState('Developer');
   const [secHardening, setSecHardening] = useState<any>({
     waf_sqli_protection: true,
@@ -1580,6 +1584,7 @@ export default function App() {
       ]);
 
       if (mRes?.members) setTeamMembers(mRes.members);
+      if (mRes?.invitations) setTeamInvitations(mRes.invitations);
       if (hRes?.hardening) setSecHardening(hRes.hardening);
       if (sRes?.sessions) setUserSessions(sRes.sessions);
       if (aRes?.logs) setSecAuditLogs(aRes.logs);
@@ -2481,6 +2486,26 @@ export default function App() {
     const matchesStack = websiteStackFilter === 'all' || site.site_type === websiteStackFilter;
     return matchesSearch && matchesStack;
   });
+
+  const inviteRouteMatch = window.location.pathname.match(/^\/invite\/([A-Za-z0-9]+)\/?$/);
+  if (inviteRouteMatch && !isLoggedIn) {
+    return (
+      <AcceptInvitePage
+        token={inviteRouteMatch[1]}
+        onGoToLogin={() => {
+          window.history.replaceState(null, '', '/');
+          window.location.reload();
+        }}
+        onAccepted={(_token, username) => {
+          window.history.replaceState(null, '', '/team');
+          localStorage.removeItem('hz_logged_out');
+          setIsLoggedIn(true);
+          setLoginUser(username);
+          showToast(`Welcome, ${username}! Your account is active.`);
+        }}
+      />
+    );
+  }
 
   if (!isLoggedIn) {
     return (
@@ -5951,7 +5976,14 @@ export default function App() {
                     <span>Refresh</span>
                   </button>
                   <button
-                    onClick={() => setShowInviteModal(true)}
+                    onClick={() => { setInviteMode('password'); setShowInviteModal(true); }}
+                    className="bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-slate-950 font-bold px-5 py-2.5 rounded-xl text-sm transition-all shadow-lg shadow-emerald-500/25 flex items-center gap-2 cursor-pointer"
+                  >
+                    <Key className="w-4 h-4" />
+                    <span>Create with Password</span>
+                  </button>
+                  <button
+                    onClick={() => { setInviteMode('invite'); setShowInviteModal(true); }}
                     className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 font-bold px-5 py-2.5 rounded-xl text-sm transition-all shadow-lg shadow-cyan-500/25 flex items-center gap-2 cursor-pointer"
                   >
                     <UserPlus className="w-4 h-4" />
@@ -6052,7 +6084,7 @@ export default function App() {
                           <tr key={m.id} className="hover:bg-slate-800/40 transition-colors">
                             <td className="p-4">
                               <div className="flex items-center gap-3">
-                                <img src={m.avatar} alt={m.name} className="w-9 h-9 rounded-full bg-slate-800 border border-slate-700" />
+                                <div className="w-9 h-9 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-[11px] font-bold text-cyan-300">{(m.name || m.username || "?").slice(0, 2).toUpperCase()}</div>
                                 <div>
                                   <p className="font-bold text-white text-sm">{m.name}</p>
                                   <p className="text-[11px] text-slate-400">{m.email}</p>
@@ -6132,6 +6164,27 @@ export default function App() {
                                 >
                                   Edit Role
                                 </button>
+                                <button
+                                  onClick={async () => {
+                                    const pw = prompt(`Set a new password for ${m.username} (min 8 chars, upper, lower, number):`);
+                                    if (!pw) return;
+                                    try {
+                                      const res = await fetch(`${API_BASE}/api/v1/team/members`, {
+                                        method: 'PUT',
+                                        headers: getHeaders(true),
+                                        body: JSON.stringify({ username: m.username, password: pw }),
+                                      });
+                                      const d = await res.json().catch(() => ({}));
+                                      showToast(res.ok ? (d.message || 'Password updated') : `Error: ${d.error || res.statusText}`);
+                                    } catch (err: any) {
+                                      showToast(`Error: ${err?.message || 'Network error'}`);
+                                    }
+                                  }}
+                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 transition-all cursor-pointer text-xs"
+                                  title="Reset Password"
+                                >
+                                  Reset Password
+                                </button>
                                 {m.username !== (profileUsername || loginUser) && (
                                   <button
                                     onClick={async () => {
@@ -6165,6 +6218,81 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
+
+                  {teamInvitations.length > 0 && (
+                    <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+                      <div className="px-4 py-3 border-b border-slate-800 text-xs font-bold text-amber-300 flex items-center gap-2">
+                        <Mail className="w-4 h-4" /> Pending Invitations ({teamInvitations.length})
+                      </div>
+                      <table className="w-full text-left text-xs font-mono">
+                        <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 uppercase tracking-wider">
+                          <tr>
+                            <th className="p-4">Invitee</th>
+                            <th className="p-4">Role</th>
+                            <th className="p-4">Status</th>
+                            <th className="p-4">Expires</th>
+                            <th className="p-4 text-right">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60 text-slate-200">
+                          {teamInvitations.map((inv) => (
+                            <tr key={inv.id} className="hover:bg-slate-800/40">
+                              <td className="p-4">
+                                <p className="font-bold text-white text-sm">{inv.name}</p>
+                                <p className="text-[11px] text-slate-400">{inv.email}</p>
+                              </td>
+                              <td className="p-4">{inv.role}</td>
+                              <td className="p-4">
+                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${inv.status === 'expired' ? 'bg-rose-500/10 text-rose-400 border-rose-500/30' : 'bg-amber-500/10 text-amber-400 border-amber-500/30'}`}>
+                                  {inv.status}
+                                </span>
+                              </td>
+                              <td className="p-4 text-[11px] text-slate-400">{new Date(inv.expires_at).toLocaleString()}</td>
+                              <td className="p-4 text-right">
+                                <div className="flex items-center justify-end gap-2">
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        const res = await fetch(`${API_BASE}/api/v1/team/invitations/resend`, {
+                                          method: 'POST',
+                                          headers: getHeaders(true),
+                                          body: JSON.stringify({ id: inv.id, send_email: true }),
+                                        });
+                                        const d = await res.json().catch(() => ({}));
+                                        if (!res.ok) { showToast(`Error: ${d.error || res.statusText}`); return; }
+                                        if (d.invite_url) {
+                                          try { await navigator.clipboard.writeText(d.invite_url); } catch {}
+                                        }
+                                        showToast(`New invite link copied. ${d.email_status || ''}`);
+                                        fetchSecurityAndTeamData();
+                                      } catch (err: any) {
+                                        showToast(`Error: ${err?.message || 'Network error'}`);
+                                      }
+                                    }}
+                                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 cursor-pointer text-xs"
+                                  >
+                                    Regenerate Link
+                                  </button>
+                                  <button
+                                    onClick={async () => {
+                                      if (!confirm(`Revoke invitation for ${inv.email}?`)) return;
+                                      const res = await fetch(`${API_BASE}/api/v1/team/invitations?id=${inv.id}`, { method: 'DELETE', headers: getHeaders() });
+                                      const d = await res.json().catch(() => ({}));
+                                      showToast(res.ok ? 'Invitation revoked' : `Error: ${d.error || res.statusText}`);
+                                      fetchSecurityAndTeamData();
+                                    }}
+                                    className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 border border-slate-800 cursor-pointer text-xs"
+                                  >
+                                    Revoke
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -6527,106 +6655,16 @@ export default function App() {
                 </div>
               )}
 
-              {/* INVITE TEAM MEMBER MODAL */}
-              {showInviteModal && (
-                <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
-                  <div className="bg-slate-900 border border-slate-800 w-full max-w-md rounded-2xl p-6 space-y-4 shadow-2xl animate-scale-up">
-                    <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                      <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                        <UserPlus className="w-5 h-5 text-cyan-400" />
-                        <span>Invite Team Member</span>
-                      </h3>
-                      <button
-                        onClick={() => setShowInviteModal(false)}
-                        className="text-slate-400 hover:text-white text-sm font-bold"
-                      >
-                        ✕
-                      </button>
-                    </div>
-
-                    <div className="space-y-3">
-                      <div>
-                        <label className="text-xs font-semibold text-slate-400">Full Name:</label>
-                        <input
-                          type="text"
-                          value={inviteName}
-                          onChange={(e) => setInviteName(e.target.value)}
-                          placeholder="Full Name"
-                          className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-white outline-none mt-1"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-xs font-semibold text-slate-400">Email Address:</label>
-                        <input
-                          type="email"
-                          value={inviteEmail}
-                          onChange={(e) => setInviteEmail(e.target.value)}
-                          placeholder="user@example.com"
-                          className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-white outline-none mt-1"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-xs font-semibold text-slate-400">RBAC Role:</label>
-                        <select
-                          value={inviteRole}
-                          onChange={(e) => setInviteRole(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-cyan-300 outline-none mt-1 cursor-pointer"
-                        >
-                          <option value="DevOps Engineer">DevOps Engineer (Websites & Files)</option>
-                          <option value="Database Manager">Database Manager (SQL & DBs)</option>
-                          <option value="Administrator">Administrator (Full Access)</option>
-                          <option value="Auditor">Auditor (Read Only)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="flex justify-end gap-3 pt-2">
-                      <button
-                        onClick={() => setShowInviteModal(false)}
-                        className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-xl cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        onClick={async () => {
-                          if (!inviteEmail) {
-                            showToast('Please enter a valid email address');
-                            return;
-                          }
-                          try {
-                            const res = await fetch(`${API_BASE}/api/v1/team/invite`, {
-                              method: 'POST',
-                              headers: getHeaders(true),
-                              body: JSON.stringify({ name: inviteName, email: inviteEmail, role: inviteRole }),
-                            });
-                            const data = await res.json().catch(() => ({}));
-                            if (!res.ok) {
-                              showToast(`Error: ${data.error || res.statusText}`);
-                              return;
-                            }
-                            if (data.temporary_password) {
-                              setNewMemberTempPass({ username: data.username, password: data.temporary_password });
-                            }
-                            showToast(data.message || `Created team account for ${inviteEmail}`);
-                            setShowInviteModal(false);
-                            setInviteName('');
-                            setInviteEmail('');
-                            fetchSecurityAndTeamData();
-                          } catch (e: any) {
-                            showToast(`Failed to create member: ${e?.message || 'Network error'}`);
-                          }
-                        }}
-                        className="px-5 py-2 bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 text-xs font-bold rounded-xl cursor-pointer shadow-lg shadow-cyan-500/25 flex items-center gap-2"
-                      >
-                        <UserPlus className="w-4 h-4" />
-                        <span>Create Team Account</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
+              {/* ADD TEAM MEMBER MODAL (password or invite) */}
+              <TeamInviteModal
+                open={showInviteModal}
+                initialMode={inviteMode}
+                apiBase={API_BASE}
+                getHeaders={getHeaders}
+                onClose={() => setShowInviteModal(false)}
+                onSuccess={() => fetchSecurityAndTeamData()}
+                showToast={showToast}
+              />
             </div>
           )}
 

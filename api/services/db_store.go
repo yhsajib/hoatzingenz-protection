@@ -219,6 +219,20 @@ func (s *DBStore) initTables() error {
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			UNIQUE(database_name, username, engine, host)
 		);`,
+		`CREATE TABLE IF NOT EXISTS team_invitations (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			token_hash TEXT UNIQUE NOT NULL,
+			name TEXT NOT NULL DEFAULT '',
+			username TEXT NOT NULL DEFAULT '',
+			email TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'developer',
+			invited_by TEXT NOT NULL DEFAULT 'admin',
+			status TEXT NOT NULL DEFAULT 'pending',
+			expires_at DATETIME NOT NULL,
+			accepted_at DATETIME,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_team_invitations_email ON team_invitations(email);`,
 	}
 
 	for _, q := range queries {

@@ -31,9 +31,9 @@ export function validateUsername(username: string): { valid: boolean; message?: 
   if (username.length > 30) {
     return { valid: false, message: 'Username cannot exceed 30 characters.' };
   }
-  const usernameRegex = /^[a-zA-Z0-9_-]+$/;
+  const usernameRegex = /^[a-zA-Z0-9._-]+$/;
   if (!usernameRegex.test(username)) {
-    return { valid: false, message: 'Username can only contain letters, numbers, underscores, and hyphens.' };
+    return { valid: false, message: 'Username can only contain letters, numbers, dots, underscores, and hyphens.' };
   }
   return { valid: true };
 }
