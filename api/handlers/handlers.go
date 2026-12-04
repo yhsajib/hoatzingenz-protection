@@ -529,6 +529,18 @@ func (h *APIHandler) HandleWebsites(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				log.Printf("[WARN] Provisioning warning/error for %s: %v", domain, err)
 			}
+
+			// Actually issue the Let's Encrypt certificate when SSL was requested.
+			// Previously only the DB flag was set, leaving nginx without a 443 block (Cloudflare 520).
+			if req.SSLEnabled {
+				if _, err := h.VHostEngine.IssueSSL(domain, ""); err != nil {
+					log.Printf("[WARN] SSL issuance failed for %s: %v", domain, err)
+					provisionSteps = append(provisionSteps, "SSL issuance failed (retry from the SSL tab): "+err.Error())
+					req.SSLEnabled = false
+				} else {
+					provisionSteps = append(provisionSteps, "Let's Encrypt SSL certificate issued")
+				}
+			}
 		}
 
 		// Sync newly created DB, DB user, and DB grant into the centralized Databases & Users stores
