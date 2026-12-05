@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -44,6 +45,7 @@ func NewDBStore(dbPath string) (*DBStore, error) {
 		return nil, fmt.Errorf("failed to initialize db tables: %w", err)
 	}
 
+	store.initTeamAccessTable()
 	store.seedInitialData()
 
 	return store, nil
@@ -74,6 +76,9 @@ func (s *DBStore) initTables() error {
 			force_https INTEGER DEFAULT 0,
 			hsts_enabled INTEGER DEFAULT 0,
 			site_title TEXT DEFAULT '',
+			admin_user TEXT DEFAULT '',
+			admin_pass TEXT DEFAULT '',
+			admin_email TEXT DEFAULT '',
 			db_name TEXT DEFAULT '',
 			db_user TEXT DEFAULT '',
 			db_pass TEXT DEFAULT '',
@@ -195,7 +200,8 @@ func (s *DBStore) initTables() error {
 			processes INTEGER NOT NULL DEFAULT 0,
 			req_per_min REAL NOT NULL DEFAULT 0,
 			bandwidth_kbps REAL NOT NULL DEFAULT 0,
-			disk_mb REAL NOT NULL DEFAULT 0
+			disk_mb REAL NOT NULL DEFAULT 0,
+			visitors INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_site_metrics_domain_ts ON site_metrics(domain, ts);`,
 		`CREATE TABLE IF NOT EXISTS database_users (
@@ -233,6 +239,54 @@ func (s *DBStore) initTables() error {
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_team_invitations_email ON team_invitations(email);`,
+		`CREATE TABLE IF NOT EXISTS git_deployments_config (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			website_id INTEGER DEFAULT 0,
+			domain_name TEXT UNIQUE NOT NULL,
+			repo_url TEXT NOT NULL DEFAULT '',
+			branch TEXT NOT NULL DEFAULT 'main',
+			subdirectory TEXT DEFAULT '',
+			auth_type TEXT NOT NULL DEFAULT 'public',
+			access_token TEXT DEFAULT '',
+			ssh_public_key TEXT DEFAULT '',
+			ssh_key_path TEXT DEFAULT '',
+			zero_downtime INTEGER NOT NULL DEFAULT 0,
+			keep_releases INTEGER NOT NULL DEFAULT 5,
+			auto_deploy INTEGER NOT NULL DEFAULT 0,
+			webhook_secret TEXT DEFAULT '',
+			run_migrations INTEGER NOT NULL DEFAULT 1,
+			run_npm_build INTEGER NOT NULL DEFAULT 0,
+			run_optimize INTEGER NOT NULL DEFAULT 1,
+			deploy_script TEXT DEFAULT '',
+			queue_worker_enabled INTEGER NOT NULL DEFAULT 0,
+			queue_connection TEXT DEFAULT 'database',
+			queue_name TEXT DEFAULT 'default',
+			scheduler_enabled INTEGER NOT NULL DEFAULT 0,
+			maintenance_mode INTEGER NOT NULL DEFAULT 0,
+			current_release TEXT DEFAULT '',
+			last_commit_hash TEXT DEFAULT '',
+			last_commit_msg TEXT DEFAULT '',
+			last_deploy_at TEXT DEFAULT '',
+			last_deploy_status TEXT DEFAULT '',
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS git_deployment_history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			website_id INTEGER DEFAULT 0,
+			domain_name TEXT NOT NULL,
+			trigger TEXT NOT NULL DEFAULT 'manual',
+			branch TEXT NOT NULL DEFAULT 'main',
+			commit_hash TEXT DEFAULT '',
+			commit_message TEXT DEFAULT '',
+			author TEXT DEFAULT '',
+			release_id TEXT DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'queued',
+			log_output TEXT DEFAULT '',
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			finished_at DATETIME
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_git_deploy_history_domain ON git_deployment_history(domain_name, id DESC);`,
 	}
 
 	for _, q := range queries {
@@ -252,11 +306,15 @@ func (s *DBStore) initTables() error {
 		"ALTER TABLE websites ADD COLUMN force_https INTEGER DEFAULT 0;",
 		"ALTER TABLE websites ADD COLUMN hsts_enabled INTEGER DEFAULT 0;",
 		"ALTER TABLE websites ADD COLUMN site_title TEXT DEFAULT '';",
+		"ALTER TABLE websites ADD COLUMN admin_user TEXT DEFAULT '';",
+		"ALTER TABLE websites ADD COLUMN admin_pass TEXT DEFAULT '';",
+		"ALTER TABLE websites ADD COLUMN admin_email TEXT DEFAULT '';",
 		"ALTER TABLE websites ADD COLUMN app_port INTEGER DEFAULT 0;",
 		"ALTER TABLE users ADD COLUMN two_factor_enabled INTEGER DEFAULT 0;",
 		"ALTER TABLE users ADD COLUMN two_factor_secret TEXT DEFAULT '';",
 		"ALTER TABLE security_events ADD COLUMN username TEXT DEFAULT '';",
 		"ALTER TABLE security_events ADD COLUMN ip_address TEXT DEFAULT '';",
+		"ALTER TABLE site_metrics ADD COLUMN visitors INTEGER NOT NULL DEFAULT 0;",
 	}
 	for _, m := range migrations {
 		_, _ = s.db.Exec(m)
@@ -404,6 +462,34 @@ func (s *DBStore) GetFTPAccounts() []models.FTPAccount {
 	return list
 }
 
+func (s *DBStore) GetFTPAccountByID(id int64) (*models.FTPAccount, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var a models.FTPAccount
+	var createdAtStr string
+	err := s.db.QueryRow("SELECT id, COALESCE(website_id, 0), domain_name, username, path, status, created_at FROM ftp_accounts WHERE id = ?", id).
+		Scan(&a.ID, &a.WebsiteID, &a.DomainName, &a.Username, &a.Path, &a.Status, &createdAtStr)
+	if err != nil {
+		return nil, err
+	}
+	a.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", createdAtStr)
+	return &a, nil
+}
+
+func (s *DBStore) GetFTPAccountByUsername(username string) (*models.FTPAccount, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var a models.FTPAccount
+	var createdAtStr string
+	err := s.db.QueryRow("SELECT id, COALESCE(website_id, 0), domain_name, username, path, status, created_at FROM ftp_accounts WHERE username = ?", username).
+		Scan(&a.ID, &a.WebsiteID, &a.DomainName, &a.Username, &a.Path, &a.Status, &createdAtStr)
+	if err != nil {
+		return nil, err
+	}
+	a.CreatedAt, _ = time.Parse("2006-01-02 15:04:05", createdAtStr)
+	return &a, nil
+}
+
 func (s *DBStore) AddFTPAccount(a models.FTPAccount) (models.FTPAccount, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -417,13 +503,39 @@ func (s *DBStore) AddFTPAccount(a models.FTPAccount) (models.FTPAccount, error) 
 		return a, err
 	}
 	a.ID, _ = res.LastInsertId()
+	a.Password = ""
 	return a, nil
+}
+
+func (s *DBStore) UpdateFTPAccount(a models.FTPAccount) (models.FTPAccount, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a.Status == "" {
+		a.Status = "active"
+	}
+	var err error
+	if a.ID > 0 {
+		_, err = s.db.Exec("UPDATE ftp_accounts SET website_id = ?, domain_name = ?, path = ?, status = ? WHERE id = ?",
+			a.WebsiteID, a.DomainName, a.Path, a.Status, a.ID)
+	} else {
+		_, err = s.db.Exec("UPDATE ftp_accounts SET website_id = ?, domain_name = ?, path = ?, status = ? WHERE username = ?",
+			a.WebsiteID, a.DomainName, a.Path, a.Status, a.Username)
+	}
+	a.Password = ""
+	return a, err
 }
 
 func (s *DBStore) DeleteFTPAccount(username string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec("DELETE FROM ftp_accounts WHERE username = ?", username)
+	return err
+}
+
+func (s *DBStore) DeleteFTPAccountByID(id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec("DELETE FROM ftp_accounts WHERE id = ?", id)
 	return err
 }
 
@@ -506,6 +618,7 @@ func (s *DBStore) GetWebsites() []models.Website {
 	rows, err := s.db.Query(`SELECT id, team_id, domain_name, document_root, php_version, site_type,
 		COALESCE(app_port, 0), ssl_enabled, COALESCE(ssl_provider, 'letsencrypt'), COALESCE(ssl_auto_renew, 1),
 		COALESCE(force_https, 0), COALESCE(hsts_enabled, 0), COALESCE(site_title, ''),
+		COALESCE(admin_user, ''), COALESCE(admin_pass, ''), COALESCE(admin_email, ''),
 		COALESCE(db_name, ''), COALESCE(db_user, ''), COALESCE(db_pass, ''), COALESCE(db_host, 'localhost'), COALESCE(db_engine, 'mysql'),
 		COALESCE(deep_diagnostics_enabled, 0), status, tracking_id, created_at
 		FROM websites ORDER BY id DESC`)
@@ -523,6 +636,7 @@ func (s *DBStore) GetWebsites() []models.Website {
 			&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType,
 			&w.AppPort, &sslInt, &w.SSLProvider, &autoRenewInt,
 			&forceHTTPSInt, &hstsInt, &w.SiteTitle,
+			&w.AdminUser, &w.AdminPass, &w.AdminEmail,
 			&w.DBName, &w.DBUser, &w.DBPass, &w.DBHost, &w.DBEngine,
 			&diagInt, &w.Status, &w.TrackingID, &createdAtStr,
 		); err == nil {
@@ -564,12 +678,12 @@ func (s *DBStore) AddWebsite(w models.Website) models.Website {
 	res, err := s.db.Exec(`INSERT INTO websites (
 		team_id, domain_name, document_root, php_version, site_type, app_port,
 		ssl_enabled, ssl_provider, ssl_auto_renew, force_https, hsts_enabled,
-		site_title, db_name, db_user, db_pass, db_host, db_engine,
+		site_title, admin_user, admin_pass, admin_email, db_name, db_user, db_pass, db_host, db_engine,
 		deep_diagnostics_enabled, status, tracking_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.TeamID, w.DomainName, w.DocumentRoot, w.PHPVersion, w.SiteType, w.AppPort,
 		boolInt(w.SSLEnabled), w.SSLProvider, boolInt(w.SSLAutoRenew), boolInt(w.ForceHTTPS), boolInt(w.HSTSEnabled),
-		w.SiteTitle, w.DBName, w.DBUser, w.DBPass, w.DBHost, w.DBEngine,
+		w.SiteTitle, w.AdminUser, w.AdminPass, w.AdminEmail, w.DBName, w.DBUser, w.DBPass, w.DBHost, w.DBEngine,
 		boolInt(w.DeepDiagnosticsEnabled), w.Status, w.TrackingID)
 	if err == nil {
 		w.ID, _ = res.LastInsertId()
@@ -645,12 +759,14 @@ func (s *DBStore) GetWebsiteByID(id int64) (*models.Website, error) {
 	err := s.db.QueryRow(`SELECT id, team_id, domain_name, document_root, php_version, site_type,
 		COALESCE(app_port, 0), ssl_enabled, COALESCE(ssl_provider, 'letsencrypt'), COALESCE(ssl_auto_renew, 1),
 		COALESCE(force_https, 0), COALESCE(hsts_enabled, 0), COALESCE(site_title, ''),
+		COALESCE(admin_user, ''), COALESCE(admin_pass, ''), COALESCE(admin_email, ''),
 		COALESCE(db_name, ''), COALESCE(db_user, ''), COALESCE(db_pass, ''), COALESCE(db_host, 'localhost'), COALESCE(db_engine, 'mysql'),
 		COALESCE(deep_diagnostics_enabled, 0), status, tracking_id, created_at
 		FROM websites WHERE id = ?`, id).
 		Scan(&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType,
 			&w.AppPort, &sslInt, &w.SSLProvider, &autoRenewInt,
 			&forceHTTPSInt, &hstsInt, &w.SiteTitle,
+			&w.AdminUser, &w.AdminPass, &w.AdminEmail,
 			&w.DBName, &w.DBUser, &w.DBPass, &w.DBHost, &w.DBEngine,
 			&diagInt, &w.Status, &w.TrackingID, &createdAtStr)
 	if err != nil {
@@ -675,12 +791,14 @@ func (s *DBStore) GetWebsiteByDomain(domain string) (*models.Website, error) {
 	err := s.db.QueryRow(`SELECT id, team_id, domain_name, document_root, php_version, site_type,
 		COALESCE(app_port, 0), ssl_enabled, COALESCE(ssl_provider, 'letsencrypt'), COALESCE(ssl_auto_renew, 1),
 		COALESCE(force_https, 0), COALESCE(hsts_enabled, 0), COALESCE(site_title, ''),
+		COALESCE(admin_user, ''), COALESCE(admin_pass, ''), COALESCE(admin_email, ''),
 		COALESCE(db_name, ''), COALESCE(db_user, ''), COALESCE(db_pass, ''), COALESCE(db_host, 'localhost'), COALESCE(db_engine, 'mysql'),
 		COALESCE(deep_diagnostics_enabled, 0), status, tracking_id, created_at
 		FROM websites WHERE LOWER(domain_name) = LOWER(?)`, domain).
 		Scan(&w.ID, &w.TeamID, &w.DomainName, &w.DocumentRoot, &w.PHPVersion, &w.SiteType,
 			&w.AppPort, &sslInt, &w.SSLProvider, &autoRenewInt,
 			&forceHTTPSInt, &hstsInt, &w.SiteTitle,
+			&w.AdminUser, &w.AdminPass, &w.AdminEmail,
 			&w.DBName, &w.DBUser, &w.DBPass, &w.DBHost, &w.DBEngine,
 			&diagInt, &w.Status, &w.TrackingID, &createdAtStr)
 	if err != nil {
@@ -700,6 +818,14 @@ func (s *DBStore) UpdateWebsiteStatus(domain string, status string) error {
 	defer s.mu.Unlock()
 
 	_, err := s.db.Exec("UPDATE websites SET status = ? WHERE LOWER(domain_name) = LOWER(?)", status, domain)
+	return err
+}
+
+func (s *DBStore) UpdateWebsiteAdminCredentials(domain, adminUser, adminPass string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.db.Exec("UPDATE websites SET admin_user = ?, admin_pass = ? WHERE LOWER(domain_name) = LOWER(?)", adminUser, adminPass, domain)
 	return err
 }
 
@@ -797,6 +923,46 @@ func (s *DBStore) GetMetricsHistory() []models.ServerMetric {
 		}
 	}
 	return list
+}
+
+// HostMetricAverages holds rolling 1h and 24h host CPU & RAM averages from server_metrics.
+type HostMetricAverages struct {
+	CPUAvg1h   float64
+	RAMAvg1h   float64
+	Samples1h  int
+	CPUAvg24h  float64
+	CPUPeak24h float64
+	RAMAvg24h  float64
+	RAMPeak24h float64
+	Samples24h int
+}
+
+// GetHostMetricAverages computes rolling 1-hour and 24-hour CPU and RAM averages from server_metrics.
+func (s *DBStore) GetHostMetricAverages() HostMetricAverages {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var out HostMetricAverages
+	_ = s.db.QueryRow(`
+		SELECT COALESCE(AVG(cpu_percent), 0), COALESCE(AVG(ram_percent), 0), COUNT(*)
+		FROM server_metrics
+		WHERE created_at >= datetime('now', '-1 hour')
+	`).Scan(&out.CPUAvg1h, &out.RAMAvg1h, &out.Samples1h)
+
+	_ = s.db.QueryRow(`
+		SELECT COALESCE(AVG(cpu_percent), 0), COALESCE(MAX(cpu_percent), 0),
+		       COALESCE(AVG(ram_percent), 0), COALESCE(MAX(ram_percent), 0), COUNT(*)
+		FROM server_metrics
+		WHERE created_at >= datetime('now', '-24 hours')
+	`).Scan(&out.CPUAvg24h, &out.CPUPeak24h, &out.RAMAvg24h, &out.RAMPeak24h, &out.Samples24h)
+
+	out.CPUAvg1h = math.Round(out.CPUAvg1h*10) / 10
+	out.RAMAvg1h = math.Round(out.RAMAvg1h*10) / 10
+	out.CPUAvg24h = math.Round(out.CPUAvg24h*10) / 10
+	out.CPUPeak24h = math.Round(out.CPUPeak24h*10) / 10
+	out.RAMAvg24h = math.Round(out.RAMAvg24h*10) / 10
+	out.RAMPeak24h = math.Round(out.RAMPeak24h*10) / 10
+	return out
 }
 
 // Mail & Databases CRUD

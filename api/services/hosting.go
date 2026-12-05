@@ -30,7 +30,7 @@ import (
 // Basics
 // ---------------------------------------------------------------------------
 
-var domainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9.\-]*[a-z0-9])?$`)
+var domainRe = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$`)
 var identRe = regexp.MustCompile(`^[a-zA-Z0-9_\-]{1,64}$`)
 var cronScheduleRe = regexp.MustCompile(`^[0-9*/,\-]+( [0-9*/,\-]+){4}$`)
 var nonAlnumRe = regexp.MustCompile(`[^a-zA-Z0-9]`)
@@ -73,9 +73,17 @@ func RandomString(n int) string {
 }
 
 func runCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	return runCmdEnv(timeout, nil, name, args...)
+}
+
+func runCmdEnv(timeout time.Duration, extraEnv []string, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	out, err := cmd.CombinedOutput()
 	s := strings.TrimSpace(string(out))
 	if err != nil {
 		if s == "" {
@@ -583,6 +591,15 @@ func (v *VHostAutomationEngine) Provision(site *models.Website) ([]string, error
 
 	switch site.SiteType {
 	case "wordpress":
+		if strings.TrimSpace(site.GitRepoURL) != "" {
+			logf("Git repository configured (%s); skipping WordPress core download in favor of Git deployment", site.GitRepoURL)
+			if err := WriteWPConfig(site.DocumentRoot, *site); err != nil {
+				logf("Warning writing wp-config.php: %v", err)
+			} else {
+				logf("Generated wp-config.php with unique cryptographic salts for Git deployment")
+			}
+			break
+		}
 		logf("Downloading WordPress core release...")
 		if err := InstallWordPress(site.DocumentRoot); err != nil {
 			return steps, fmt.Errorf("failed to download/extract WordPress core: %w", err)
@@ -596,17 +613,35 @@ func (v *VHostAutomationEngine) Provision(site *models.Website) ([]string, error
 
 	case "laravel":
 		logf("Initializing Laravel application environment...")
+		if strings.TrimSpace(site.GitRepoURL) != "" {
+			logf("Git repository configured (%s); skipping fresh Composer scaffold in favor of Git deployment", site.GitRepoURL)
+			envContent := v.GenerateEnvConfig(*site)
+			_ = os.WriteFile(filepath.Join(site.DocumentRoot, ".env"), []byte(envContent), 0640)
+			logf("Generated Laravel .env configuration for Git deployment")
+			break
+		}
 		composerBin, compErr := exec.LookPath("composer")
+		if compErr != nil {
+			for _, candidate := range []string{"/usr/local/bin/composer", "/usr/bin/composer"} {
+				if _, err := os.Stat(candidate); err == nil {
+					composerBin = candidate
+					compErr = nil
+					break
+				}
+			}
+		}
 		if compErr == nil {
 			if _, statErr := os.Stat(filepath.Join(site.DocumentRoot, "artisan")); os.IsNotExist(statErr) {
-				if out, err := runCmd(3*time.Minute, composerBin, "create-project", "--no-interaction", "--prefer-dist", "laravel/laravel", site.DocumentRoot); err == nil {
+				if out, err := runCmdEnv(4*time.Minute, []string{"COMPOSER_ALLOW_SUPERUSER=1"}, composerBin, "create-project", "--no-interaction", "--prefer-dist", "laravel/laravel", site.DocumentRoot); err == nil {
 					logf("Installed Laravel project via Composer")
 				} else {
 					logf("Composer create-project skipped/failed (%v: %s); creating directory skeleton", err, strings.TrimSpace(out))
 				}
 			}
+		} else {
+			logf("Composer not found in PATH; creating Laravel directory skeleton")
 		}
-		for _, d := range []string{"app", "bootstrap", "config", "database", "public", "resources", "routes", "storage"} {
+		for _, d := range []string{"app", "bootstrap", "bootstrap/cache", "config", "database", "public", "resources", "routes", "storage", "storage/app/public"} {
 			_ = os.MkdirAll(filepath.Join(site.DocumentRoot, d), 0755)
 		}
 		envContent := v.GenerateEnvConfig(*site)
@@ -616,8 +651,30 @@ func (v *VHostAutomationEngine) Provision(site *models.Website) ([]string, error
 			_ = os.WriteFile(filepath.Join(site.DocumentRoot, "public", "index.php"), []byte(stubPHP), 0644)
 		}
 		logf("Generated Laravel .env configuration")
+		artisanPath := filepath.Join(site.DocumentRoot, "artisan")
+		if _, statErr := os.Stat(artisanPath); statErr == nil {
+			if phpBin, phpErr := exec.LookPath("php"); phpErr == nil {
+				if out, err := runCmd(1*time.Minute, phpBin, artisanPath, "storage:link"); err == nil {
+					logf("Created Laravel storage symlink (public/storage -> storage/app/public)")
+				} else {
+					logf("Laravel storage:link note: %v (%s)", err, strings.TrimSpace(out))
+				}
+				if !skipDBProvision {
+					if out, err := runCmd(2*time.Minute, phpBin, artisanPath, "migrate", "--force"); err == nil {
+						logf("Executed Laravel database migrations")
+					} else {
+						logf("Laravel migrate note: %v (%s)", err, strings.TrimSpace(out))
+					}
+				}
+				_, _ = runCmd(30*time.Second, phpBin, artisanPath, "config:clear")
+			}
+		}
 
 	case "nodejs":
+		if strings.TrimSpace(site.GitRepoURL) != "" {
+			logf("Git repository configured (%s); skipping Node.js starter scaffold in favor of Git deployment", site.GitRepoURL)
+			break
+		}
 		logf("Initializing Node.js application core...")
 		pkgJSON := fmt.Sprintf(`{
   "name": "%s",
@@ -644,6 +701,10 @@ server.listen(port, () => console.log('Listening on ' + port));
 		logf("Generated Node.js app.js and package.json")
 
 	case "python":
+		if strings.TrimSpace(site.GitRepoURL) != "" {
+			logf("Git repository configured (%s); skipping Python starter scaffold in favor of Git deployment", site.GitRepoURL)
+			break
+		}
 		logf("Initializing Python Flask WSGI core...")
 		appPy := fmt.Sprintf(`from flask import Flask
 app = Flask(__name__)
@@ -660,6 +721,10 @@ if __name__ == '__main__':
 		logf("Generated Python app.py and requirements.txt")
 
 	case "php":
+		if strings.TrimSpace(site.GitRepoURL) != "" {
+			logf("Git repository configured (%s); skipping PHP starter scaffold in favor of Git deployment", site.GitRepoURL)
+			break
+		}
 		logf("Initializing Generic PHP Info dashboard...")
 		indexPHP := fmt.Sprintf(`<?php
 ?>
@@ -691,6 +756,10 @@ if __name__ == '__main__':
 		logf("Generated index.php")
 
 	default:
+		if strings.TrimSpace(site.GitRepoURL) != "" {
+			logf("Git repository configured (%s); skipping Static HTML starter scaffold in favor of Git deployment", site.GitRepoURL)
+			break
+		}
 		logf("Initializing Static HTML5 website core...")
 		indexHTML := fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en">
@@ -742,6 +811,9 @@ if __name__ == '__main__':
 	}
 
 	_, _ = runCmd(2*time.Minute, "chown", "-R", "www-data:www-data", site.DocumentRoot)
+	if site.SiteType == "laravel" {
+		_, _ = runCmd(1*time.Minute, "chmod", "-R", "775", filepath.Join(site.DocumentRoot, "storage"), filepath.Join(site.DocumentRoot, "bootstrap", "cache"))
+	}
 	logf("Set ownership www-data:www-data")
 
 	if fpmPoolDir != "" {
@@ -861,6 +933,79 @@ if (file_exists($root . '/wp-load.php') && file_exists($root . '/wp-admin/includ
 	}
 
 	_, _ = runCmd(time.Minute, "chown", "-R", "www-data:www-data", site.DocumentRoot)
+}
+
+// ResetWPAdminPassword updates the WordPress administrator password via WP-CLI or PHP wp-load.php
+// and returns the resolved administrator username.
+func ResetWPAdminPassword(docRoot, adminUser, newPass string) (string, error) {
+	if strings.TrimSpace(docRoot) == "" {
+		return "", fmt.Errorf("website document root is not set")
+	}
+	if _, err := os.Stat(filepath.Join(docRoot, "wp-load.php")); err != nil {
+		return "", fmt.Errorf("WordPress installation not found in %s", docRoot)
+	}
+	newPass = strings.TrimSpace(newPass)
+	if len(newPass) < 8 {
+		newPass = GenerateSecurePassword(16)
+	}
+
+	// Prefer WP-CLI when installed
+	if wpBin, err := exec.LookPath("wp"); err == nil {
+		target := strings.TrimSpace(adminUser)
+		if target == "" {
+			if out, err := runCmd(30*time.Second, wpBin, "user", "list", "--role=administrator", "--field=user_login", "--path="+docRoot, "--allow-root"); err == nil {
+				lines := strings.Split(strings.TrimSpace(out), "\n")
+				if len(lines) > 0 && strings.TrimSpace(lines[0]) != "" {
+					target = strings.TrimSpace(lines[0])
+				}
+			}
+		}
+		if target != "" {
+			if _, err := runCmd(30*time.Second, wpBin, "user", "update", target, "--user_pass="+newPass, "--path="+docRoot, "--allow-root"); err == nil {
+				return target, nil
+			}
+		}
+	}
+
+	// Fallback via PHP using wp-load.php
+	phpScript := fmt.Sprintf(`<?php
+$root = '%s';
+require_once $root . '/wp-load.php';
+$target = '%s';
+$user = $target !== '' ? get_user_by('login', $target) : false;
+if (!$user) {
+    $admins = get_users(['role' => 'administrator', 'number' => 1, 'orderby' => 'ID', 'order' => 'ASC']);
+    if (!empty($admins)) {
+        $user = $admins[0];
+    }
+}
+if (!$user) {
+    fwrite(STDERR, "No WordPress administrator user found\n");
+    exit(1);
+}
+wp_set_password('%s', $user->ID);
+echo "WP_USER:" . $user->user_login . "\n";
+`, phpEscape(docRoot), phpEscape(strings.TrimSpace(adminUser)), phpEscape(newPass))
+
+	scriptPath := filepath.Join(docRoot, fmt.Sprintf(".hz-wp-reset-%d.php", time.Now().UnixNano()))
+	if err := os.WriteFile(scriptPath, []byte(phpScript), 0600); err != nil {
+		return "", fmt.Errorf("failed to write helper script: %w", err)
+	}
+	defer os.Remove(scriptPath)
+
+	out, err := runCmd(45*time.Second, "php", scriptPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to reset WordPress password: %s", strings.TrimSpace(out))
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "WP_USER:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "WP_USER:")), nil
+		}
+	}
+	if strings.TrimSpace(adminUser) != "" {
+		return strings.TrimSpace(adminUser), nil
+	}
+	return "admin", nil
 }
 func (v *VHostAutomationEngine) Deprovision(site models.Website, removeFiles, dropDB bool) []string {
 	var steps []string

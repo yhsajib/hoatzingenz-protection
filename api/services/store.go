@@ -20,6 +20,8 @@ type MemoryStore struct {
 	securityEvents   []models.SecurityEvent
 	errorDiagnostics []models.ErrorDiagnostic
 	serverMetrics    []models.ServerMetric
+	gitConfigs       map[string]models.GitDeploymentConfig
+	gitDeployments   []models.GitDeploymentRecord
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -33,6 +35,8 @@ func NewMemoryStore() *MemoryStore {
 		securityEvents:   make([]models.SecurityEvent, 0),
 		errorDiagnostics: make([]models.ErrorDiagnostic, 0),
 		serverMetrics:    make([]models.ServerMetric, 0),
+		gitConfigs:       make(map[string]models.GitDeploymentConfig),
+		gitDeployments:   make([]models.GitDeploymentRecord, 0),
 	}
 
 	return store
@@ -190,17 +194,70 @@ func (s *MemoryStore) DeleteDatabase(id int64) bool {
 func (s *MemoryStore) GetFTPAccounts() []models.FTPAccount {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.ftpAccounts
+	out := make([]models.FTPAccount, len(s.ftpAccounts))
+	copy(out, s.ftpAccounts)
+	return out
+}
+
+func (s *MemoryStore) GetFTPAccountByID(id int64) (*models.FTPAccount, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.ftpAccounts {
+		if s.ftpAccounts[i].ID == id {
+			c := s.ftpAccounts[i]
+			return &c, true
+		}
+	}
+	return nil, false
+}
+
+func (s *MemoryStore) GetFTPAccountByUsername(username string) (*models.FTPAccount, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.ftpAccounts {
+		if s.ftpAccounts[i].Username == username {
+			c := s.ftpAccounts[i]
+			return &c, true
+		}
+	}
+	return nil, false
 }
 
 func (s *MemoryStore) AddFTPAccount(acc models.FTPAccount) models.FTPAccount {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	acc.ID = int64(len(s.ftpAccounts) + 1)
+	var maxID int64
+	for _, f := range s.ftpAccounts {
+		if f.ID > maxID {
+			maxID = f.ID
+		}
+	}
+	acc.ID = maxID + 1
 	acc.CreatedAt = time.Now()
-	acc.Status = "active"
+	if acc.Status == "" {
+		acc.Status = "active"
+	}
+	acc.Password = ""
 	s.ftpAccounts = append(s.ftpAccounts, acc)
 	return acc
+}
+
+func (s *MemoryStore) UpdateFTPAccount(acc models.FTPAccount) (models.FTPAccount, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.ftpAccounts {
+		if (acc.ID > 0 && s.ftpAccounts[i].ID == acc.ID) || (acc.Username != "" && s.ftpAccounts[i].Username == acc.Username) {
+			s.ftpAccounts[i].WebsiteID = acc.WebsiteID
+			s.ftpAccounts[i].DomainName = acc.DomainName
+			s.ftpAccounts[i].Path = acc.Path
+			if acc.Status != "" {
+				s.ftpAccounts[i].Status = acc.Status
+			}
+			s.ftpAccounts[i].Password = ""
+			return s.ftpAccounts[i], true
+		}
+	}
+	return acc, false
 }
 
 // Security Events & Metrics
@@ -393,6 +450,18 @@ func (s *MemoryStore) DeleteFTPAccount(id int64) bool {
 	defer s.mu.Unlock()
 	for i, f := range s.ftpAccounts {
 		if f.ID == id {
+			s.ftpAccounts = append(s.ftpAccounts[:i], s.ftpAccounts[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *MemoryStore) DeleteFTPAccountByUsername(username string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, f := range s.ftpAccounts {
+		if f.Username == username {
 			s.ftpAccounts = append(s.ftpAccounts[:i], s.ftpAccounts[i+1:]...)
 			return true
 		}

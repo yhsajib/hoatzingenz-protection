@@ -74,7 +74,7 @@ const nginxWordPressTemplate = `server {
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
     }
 
-    location ~ /\.ht {
+    location ~ /\.(?!well-known).* {
         deny all;
     }
 
@@ -106,7 +106,7 @@ const nginxLaravelTemplate = `server {
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
     }
 
-    location ~ /\.ht {
+    location ~ /\.(?!well-known).* {
         deny all;
     }
 }
@@ -440,10 +440,12 @@ DB_HOST=%s
 DB_PORT=%d
 DB_DATABASE=%s
 DB_USERNAME=%s
-DB_PASSWORD=%s
+DB_PASSWORD="%s"
 
 BROADCAST_DRIVER=log
+BROADCAST_CONNECTION=log
 CACHE_DRIVER=file
+CACHE_STORE=file
 FILESYSTEM_DISK=local
 QUEUE_CONNECTION=sync
 SESSION_DRIVER=file

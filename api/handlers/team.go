@@ -289,10 +289,15 @@ func formatInvitationResponse(inv models.TeamInvitation) map[string]interface{} 
 func (h *APIHandler) HandleTeamMembers(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if sc := scopeFrom(r); sc != nil && !sc.Admin {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Administrator privileges required"})
+			return
+		}
 		members := make([]map[string]interface{}, 0)
 		invitations := make([]map[string]interface{}, 0)
 		if h.DBStore != nil {
 			users := h.DBStore.GetUsers()
+			accessMap := h.DBStore.ListTeamAccess()
 			for _, u := range users {
 				email := ""
 				displayName := u.Username
@@ -318,6 +323,7 @@ func (h *APIHandler) HandleTeamMembers(w http.ResponseWriter, r *http.Request) {
 					"permissions":        teamRolePermissions(u.Role),
 					"two_factor_enabled": u.TwoFactorEnabled,
 					"status":             "active",
+					"access":             accessMap[strings.ToLower(u.Username)],
 					"last_login":         u.CreatedAt.Format(time.RFC3339),
 				})
 			}
@@ -366,6 +372,31 @@ func (h *APIHandler) HandleTeamMembers(w http.ResponseWriter, r *http.Request) {
 			case "admin", "operator", "developer", "viewer":
 			default:
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid role (expected admin, operator, developer, or viewer)"})
+				return
+			}
+			target, terr := h.DBStore.GetUserByUsername(targetUsername)
+			if terr != nil || target == nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "User not found"})
+				return
+			}
+			if strings.EqualFold(target.Username, actor.Username) && normalizeTeamRole(target.Role) != role {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "You cannot change your own role; ask another administrator"})
+				return
+			}
+			if isTeamAdmin(target) && role != "admin" {
+				admins := 0
+				for _, u := range h.DBStore.GetUsers() {
+					if isTeamAdmin(&u) {
+						admins++
+					}
+				}
+				if admins <= 1 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cannot demote the last remaining administrator"})
+					return
+				}
+			}
+			if normalizeTeamRole(target.Role) == role {
+				writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": target.Username + " already has the " + teamRoleTitle(role) + " role"})
 				return
 			}
 			if err := h.DBStore.UpdateUserRole(targetUsername, role); err != nil {
@@ -419,6 +450,7 @@ func (h *APIHandler) HandleTeamMembers(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to delete user: " + err.Error()})
 			return
 		}
+		h.DBStore.DeleteTeamAccess(username)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "User " + username + " removed"})
 
 	default:
@@ -436,6 +468,8 @@ type teamMemberActionRequest struct {
 	AutoGeneratePassword bool   `json:"auto_generate_password"`
 	ExpiresHours         int    `json:"expires_hours"`
 	SendEmail            *bool  `json:"send_email"`
+	CanCreateSites       bool   `json:"can_create_sites"`
+	MaxWebsites          int    `json:"max_websites"`
 }
 
 // HandleTeamCreate creates a team account directly with a password.
@@ -557,6 +591,19 @@ func (h *APIHandler) createTeamMemberWithPassword(w http.ResponseWriter, actor *
 	}
 	if b, err := json.Marshal(profile); err == nil {
 		_ = h.DBStore.SaveUserProfile(uid, string(b))
+	}
+
+	if role != "admin" && role != "viewer" && req.CanCreateSites {
+		maxSites := req.MaxWebsites
+		if maxSites < 0 {
+			maxSites = 0
+		}
+		_ = h.DBStore.SaveTeamAccess(services.TeamAccess{
+			Username:       username,
+			CanCreateSites: true,
+			MaxWebsites:    maxSites,
+			UpdatedBy:      actor.Username,
+		})
 	}
 
 	h.DBStore.RecordSecurityEvent(models.SecurityEvent{

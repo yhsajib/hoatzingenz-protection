@@ -96,6 +96,15 @@ type Website struct {
 	SystemdContent      string             `json:"systemd_content,omitempty"`
 	FPMPoolContent      string             `json:"fpm_pool_content,omitempty"`
 	DeployScriptContent string             `json:"deploy_script_content,omitempty"`
+	GitRepoURL          string             `json:"git_repo_url,omitempty"`
+	GitBranch           string             `json:"git_branch,omitempty"`
+	GitAuthType         string             `json:"git_auth_type,omitempty"` // public, ssh, token
+	GitAccessToken      string             `json:"git_access_token,omitempty"`
+	GitSubdirectory     string             `json:"git_subdirectory,omitempty"`
+	GitZeroDowntime     bool               `json:"git_zero_downtime,omitempty"`
+	GitAutoDeploy       bool               `json:"git_auto_deploy,omitempty"`
+	GitRunMigrations    *bool              `json:"git_run_migrations,omitempty"`
+	GitRunNpmBuild      bool               `json:"git_run_npm_build,omitempty"`
 	PHPSettings         PHPSettings        `json:"php_settings"`
 	Security            SiteSecurityConfig `json:"security"`
 	CreatedAt           time.Time          `json:"created_at"`
@@ -175,6 +184,7 @@ type FTPAccount struct {
 	WebsiteID  int64     `json:"website_id"`
 	DomainName string    `json:"domain_name"`
 	Username   string    `json:"username"`
+	Password   string    `json:"password,omitempty"`
 	Path       string    `json:"path"`
 	Status     string    `json:"status"`
 	CreatedAt  time.Time `json:"created_at"`
@@ -426,4 +436,80 @@ type DomainBandwidth struct {
 	BytesSent   int64  `json:"bytes_sent"`
 	HumanSize   string `json:"human_size"`
 	RequestCnt  int64  `json:"request_count"`
+}
+
+// GitDeploymentConfig stores Git-to-Laravel repository, build, webhook, and runtime settings
+type GitDeploymentConfig struct {
+	ID                 int64     `json:"id"`
+	WebsiteID          int64     `json:"website_id"`
+	DomainName         string    `json:"domain_name"`
+	RepoURL            string    `json:"repo_url"`
+	Branch             string    `json:"branch"`
+	Subdirectory       string    `json:"subdirectory,omitempty"`
+	AuthType           string    `json:"auth_type"` // public, ssh, token
+	AccessToken        string    `json:"access_token,omitempty"`
+	HasAccessToken     bool      `json:"has_access_token"`
+	SSHPublicKey       string    `json:"ssh_public_key,omitempty"`
+	SSHKeyPath         string    `json:"-"`
+	ZeroDowntime       bool      `json:"zero_downtime"`
+	KeepReleases       int       `json:"keep_releases"`
+	AutoDeploy         bool      `json:"auto_deploy"`
+	WebhookSecret      string    `json:"webhook_secret,omitempty"`
+	WebhookURL         string    `json:"webhook_url,omitempty"`
+	RunMigrations      bool      `json:"run_migrations"`
+	RunNpmBuild        bool      `json:"run_npm_build"`
+	RunOptimize        bool      `json:"run_optimize"`
+	DeployScript       string    `json:"deploy_script,omitempty"`
+	QueueWorkerEnabled bool      `json:"queue_worker_enabled"`
+	QueueConnection    string    `json:"queue_connection,omitempty"`
+	QueueName          string    `json:"queue_name,omitempty"`
+	SchedulerEnabled   bool      `json:"scheduler_enabled"`
+	MaintenanceMode    bool      `json:"maintenance_mode"`
+	CurrentRelease     string    `json:"current_release,omitempty"`
+	LastCommitHash     string    `json:"last_commit_hash,omitempty"`
+	LastCommitMsg      string    `json:"last_commit_msg,omitempty"`
+	LastDeployAt       string    `json:"last_deploy_at,omitempty"`
+	LastDeployStatus   string    `json:"last_deploy_status,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// GitDeploymentRecord tracks an individual deployment execution and its full output log
+type GitDeploymentRecord struct {
+	ID            int64      `json:"id"`
+	WebsiteID     int64      `json:"website_id"`
+	DomainName    string     `json:"domain_name"`
+	Trigger       string     `json:"trigger"` // manual, webhook, initial, rollback
+	Branch        string     `json:"branch"`
+	CommitHash    string     `json:"commit_hash,omitempty"`
+	CommitMessage string     `json:"commit_message,omitempty"`
+	Author        string     `json:"author,omitempty"`
+	ReleaseID     string     `json:"release_id,omitempty"`
+	Status        string     `json:"status"` // queued, running, success, failed, rolled_back
+	LogOutput     string     `json:"log_output"`
+	DurationMs    int64      `json:"duration_ms"`
+	StartedAt     time.Time  `json:"started_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+}
+
+// LaravelRelease represents a release directory in zero-downtime deployment mode
+type LaravelRelease struct {
+	ReleaseID  string    `json:"release_id"`
+	Path       string    `json:"path"`
+	IsCurrent  bool      `json:"is_current"`
+	CommitHash string    `json:"commit_hash,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// LaravelRuntimeStatus reports queue worker, scheduler, and maintenance state for a Laravel site
+type LaravelRuntimeStatus struct {
+	DomainName         string `json:"domain_name"`
+	MaintenanceMode    bool   `json:"maintenance_mode"`
+	SchedulerEnabled   bool   `json:"scheduler_enabled"`
+	SchedulerCronID    int64  `json:"scheduler_cron_id,omitempty"`
+	QueueWorkerEnabled bool   `json:"queue_worker_enabled"`
+	QueueWorkerRunning bool   `json:"queue_worker_running"`
+	QueueWorkerPID     int    `json:"queue_worker_pid,omitempty"`
+	QueueConnection    string `json:"queue_connection"`
+	QueueName          string `json:"queue_name"`
+	QueueWorkerLog     string `json:"queue_worker_log,omitempty"`
 }

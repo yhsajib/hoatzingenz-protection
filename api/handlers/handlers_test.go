@@ -205,3 +205,79 @@ func TestAPIHandlersWithDBStore(t *testing.T) {
 		t.Errorf("Expected updated password 'SuperSecretPass2026!', got '%s', err: %v", updatedDb.Password, err)
 	}
 }
+
+func TestWebsiteCreationDomainAndGitValidation(t *testing.T) {
+	dbPath := t.TempDir() + "/test_websites_validation.db"
+	dbStore, err := services.NewDBStore(dbPath)
+	if err != nil {
+		t.Fatalf("Failed to initialize test db: %v", err)
+	}
+	defer dbStore.Close()
+
+	memStore := services.NewMemoryStore()
+	h := NewAPIHandler(memStore, dbStore, nil)
+
+	// Invalid domain must be rejected for all stacks
+	stacks := []string{"wordpress", "laravel", "nodejs", "static", "python"}
+	for _, st := range stacks {
+		for _, badDomain := range []string{"nodot", "bad..domain.com", "https://example.com", "192.168.1.1", "my_site.com"} {
+			body, _ := json.Marshal(map[string]interface{}{
+				"domain_name": badDomain,
+				"site_type":   st,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/websites", bytes.NewReader(body))
+			rr := httptest.NewRecorder()
+			h.HandleWebsites(rr, req)
+			if rr.Code != http.StatusUnprocessableEntity {
+				t.Errorf("stack=%s domain=%q: expected 422, got %d (%s)", st, badDomain, rr.Code, rr.Body.String())
+			}
+		}
+	}
+
+	// Invalid git_repo_url must be rejected upfront with 422
+	badGitBody, _ := json.Marshal(map[string]interface{}{
+		"domain_name":  "static-git.example.com",
+		"site_type":    "static",
+		"git_repo_url": "/etc/passwd",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/websites", bytes.NewReader(badGitBody))
+	rr := httptest.NewRecorder()
+	h.HandleWebsites(rr, req)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for invalid git_repo_url, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// Valid non-Laravel (nodejs) website with Deploy from Git (SSH auth avoids live network clone)
+	validGitBody, _ := json.Marshal(map[string]interface{}{
+		"domain_name":       "node-git.example.com",
+		"site_type":         "nodejs",
+		"git_repo_url":      "git@github.com:org/node-app.git",
+		"git_branch":        "main",
+		"git_auth_type":     "ssh",
+		"git_zero_downtime": true,
+		"git_auto_deploy":   true,
+		"git_run_npm_build": true,
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/websites", bytes.NewReader(validGitBody))
+	rr = httptest.NewRecorder()
+	h.HandleWebsites(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for nodejs git site, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		Data      models.Website              `json:"data"`
+		GitConfig *models.GitDeploymentConfig `json:"git_config"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Data.DomainName != "node-git.example.com" || resp.Data.SiteType != "nodejs" {
+		t.Errorf("unexpected website data: %+v", resp.Data)
+	}
+	if resp.GitConfig == nil || resp.GitConfig.RepoURL != "git@github.com:org/node-app.git" {
+		t.Fatalf("expected git_config saved for nodejs site, got: %+v", resp.GitConfig)
+	}
+	if resp.GitConfig.RunMigrations || resp.GitConfig.RunOptimize {
+		t.Errorf("expected RunMigrations and RunOptimize to be false for non-Laravel stack, got %+v", resp.GitConfig)
+	}
+}

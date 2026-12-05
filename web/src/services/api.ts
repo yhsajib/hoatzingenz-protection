@@ -415,3 +415,138 @@ export async function changeDatabasePassword(name: string, password: string, use
   }
   return res.json();
 }
+
+// ---------------------------------------------------------------------------
+// Git-to-Laravel Direct Hosting, Releases, Webhooks & Runtime APIs
+// ---------------------------------------------------------------------------
+
+export async function fetchWebsiteGitConfig(domain: string): Promise<{ configured: boolean; config: any; default_script: string }> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/git?domain=${encodeURIComponent(domain)}`, { headers: authHeaders() });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to load Git deployment config');
+  return data;
+}
+
+export async function saveWebsiteGitConfig(payload: any): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/git`, {
+    method: 'PUT',
+    headers: authHeaders(true),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to save Git deployment config');
+  return data;
+}
+
+export async function generateWebsiteGitDeployKey(domain: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/git/deploy-key`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ domain }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to generate SSH deploy key');
+  return data;
+}
+
+export async function triggerWebsiteGitDeploy(domain: string, branch?: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/git/deploy`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ domain, branch }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to trigger deployment');
+  return data;
+}
+
+export async function fetchWebsiteGitDeployments(domain: string, limit = 25): Promise<any[]> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/git/deployments?domain=${encodeURIComponent(domain)}&limit=${limit}`, {
+    headers: authHeaders(),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to load deployment history');
+  return data.data || [];
+}
+
+export async function fetchWebsiteGitReleases(domain: string): Promise<any[]> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/git/releases?domain=${encodeURIComponent(domain)}`, {
+    headers: authHeaders(),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return [];
+  return data.data || [];
+}
+
+export async function rollbackWebsiteGitRelease(domain: string, release_id: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/git/rollback`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ domain, release_id }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Rollback failed');
+  return data;
+}
+
+export async function fetchLaravelEnv(domain: string): Promise<{ domain: string; env_path: string; content: string }> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/laravel/env?domain=${encodeURIComponent(domain)}`, {
+    headers: authHeaders(),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to read .env');
+  return data;
+}
+
+export async function saveLaravelEnv(domain: string, content: string, recache = true): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/laravel/env`, {
+    method: 'PUT',
+    headers: authHeaders(true),
+    body: JSON.stringify({ domain, content, recache }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to save .env');
+  return data;
+}
+
+export async function runLaravelArtisanAction(domain: string, action: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/laravel/artisan`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ domain, action }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Artisan action failed');
+  return data;
+}
+
+export async function fetchLaravelRuntimeStatus(domain: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/laravel/runtime?domain=${encodeURIComponent(domain)}`, {
+    headers: authHeaders(),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to load Laravel runtime status');
+  return data;
+}
+
+export async function controlLaravelRuntime(
+  domain: string,
+  action: 'start_queue' | 'stop_queue' | 'restart_queue' | 'enable_scheduler' | 'disable_scheduler',
+  queue_connection?: string,
+  queue_name?: string
+): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/v1/websites/laravel/runtime`, {
+    method: 'POST',
+    headers: authHeaders(true),
+    body: JSON.stringify({ domain, action, queue_connection, queue_name }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Runtime control failed');
+  return data;
+}
+
+export function getGitDeployStreamUrl(domain: string, deploymentId: number): string {
+  const token = typeof window !== 'undefined' ? (localStorage.getItem('hz_token') || '') : '';
+  const base = `${API_BASE}/api/v1/websites/git/stream?domain=${encodeURIComponent(domain)}&id=${deploymentId}`;
+  return token ? `${base}&token=${encodeURIComponent(token)}` : base;
+}

@@ -13,6 +13,9 @@ import {
   Pause,
   Play,
   Globe,
+  Users,
+  Eye,
+  Bot,
 } from 'lucide-react';
 
 export interface SiteMetricPoint {
@@ -24,6 +27,7 @@ export interface SiteMetricPoint {
   req_per_min: number;
   bandwidth_kbps: number;
   disk_mb: number;
+  visitors?: number;
 }
 
 export interface SiteProcessInfo {
@@ -43,6 +47,16 @@ export interface SiteMetricsSummary {
   ram_peak_at: number;
   peak_processes: number;
   total_requests: number;
+  peak_visitors?: number;
+}
+
+export interface VisitorStats {
+  live_online: number;
+  unique_visitors: number;
+  pageviews: number;
+  human_requests: number;
+  bot_requests: number;
+  today_visitors: number;
 }
 
 export interface SiteMetricsResponse {
@@ -52,6 +66,7 @@ export interface SiteMetricsResponse {
   host_cpu_cores: number;
   current: SiteMetricPoint;
   summary: SiteMetricsSummary;
+  visitors?: VisitorStats;
   processes: SiteProcessInfo[];
   points: SiteMetricPoint[];
 }
@@ -172,6 +187,13 @@ interface InteractiveAreaChartProps {
     getValue: (p: SiteMetricPoint) => number;
     formatValue: (v: number) => string;
   };
+  tertiarySeries?: {
+    label: string;
+    color: string;
+    getValue: (p: SiteMetricPoint) => number;
+    formatValue: (v: number) => string;
+  };
+  headerBanner?: React.ReactNode;
 }
 
 const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
@@ -190,6 +212,8 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
   range,
   minMaxCeil = 10,
   secondarySeries,
+  tertiarySeries,
+  headerBanner,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -202,13 +226,14 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const { maxVal, coords, secCoords, peakIdx } = useMemo(() => {
+  const { maxVal, coords, secCoords, tertCoords, peakIdx } = useMemo(() => {
     if (points.length === 0) {
-      return { maxVal: minMaxCeil, coords: [], secCoords: [], peakIdx: -1 };
+      return { maxVal: minMaxCeil, coords: [], secCoords: [], tertCoords: [], peakIdx: -1 };
     }
     let peak = 0;
     let pIdx = 0;
     let secPeak = 0;
+    let tertPeak = 0;
     points.forEach((p, idx) => {
       const v = getValue(p);
       if (v >= peak) {
@@ -219,8 +244,12 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
         const sv = secondarySeries.getValue(p);
         if (sv > secPeak) secPeak = sv;
       }
+      if (tertiarySeries) {
+        const tv = tertiarySeries.getValue(p);
+        if (tv > tertPeak) tertPeak = tv;
+      }
     });
-    const rawMax = Math.max(peak, secPeak, minMaxCeil);
+    const rawMax = Math.max(peak, secPeak, tertPeak, minMaxCeil);
     // Nice ceiling with ~18% headroom
     const niceMax = Math.ceil((rawMax * 1.18) / (rawMax > 100 ? 20 : rawMax > 20 ? 5 : 1)) * (rawMax > 100 ? 20 : rawMax > 20 ? 5 : 1);
 
@@ -232,9 +261,12 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
     const sc = secondarySeries
       ? points.map((p, i) => ({ x: toX(i), y: toY(secondarySeries.getValue(p)), v: secondarySeries.getValue(p) }))
       : [];
+    const tc = tertiarySeries
+      ? points.map((p, i) => ({ x: toX(i), y: toY(tertiarySeries.getValue(p)), v: tertiarySeries.getValue(p) }))
+      : [];
 
-    return { maxVal: niceMax, coords: c, secCoords: sc, peakIdx: pIdx };
-  }, [points, getValue, minMaxCeil, plotW, plotH, secondarySeries]);
+    return { maxVal: niceMax, coords: c, secCoords: sc, tertCoords: tc, peakIdx: pIdx };
+  }, [points, getValue, minMaxCeil, plotW, plotH, secondarySeries, tertiarySeries]);
 
   const linePath = useMemo(() => {
     if (coords.length === 0) return '';
@@ -251,6 +283,11 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
     if (secCoords.length === 0) return '';
     return secCoords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
   }, [secCoords]);
+
+  const tertLinePath = useMemo(() => {
+    if (tertCoords.length === 0) return '';
+    return tertCoords.map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(' ');
+  }, [tertCoords]);
 
   const yTicks = [0, 0.25, 0.5, 0.75, 1];
   const xTickIndices = useMemo(() => {
@@ -276,6 +313,7 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
 
   const hovered = hoverIdx !== null && coords[hoverIdx] ? coords[hoverIdx] : null;
   const hoveredSec = hoverIdx !== null && secCoords[hoverIdx] ? secCoords[hoverIdx] : null;
+  const hoveredTert = hoverIdx !== null && tertCoords[hoverIdx] ? tertCoords[hoverIdx] : null;
 
   return (
     <div className="bg-slate-900/85 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-3">
@@ -312,8 +350,16 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
               <span>{secondarySeries.label}</span>
             </div>
           )}
+          {tertiarySeries && (
+            <div className="flex items-center gap-1.5 text-slate-300">
+              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: tertiarySeries.color }} />
+              <span>{tertiarySeries.label}</span>
+            </div>
+          )}
         </div>
       </div>
+
+      {headerBanner}
 
       <div className="relative">
         {points.length === 0 ? (
@@ -425,6 +471,18 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
                 />
               )}
 
+              {/* Tertiary Line (e.g. Real Visitors) */}
+              {tertiarySeries && tertLinePath && (
+                <path
+                  d={tertLinePath}
+                  fill="none"
+                  stroke={tertiarySeries.color}
+                  strokeWidth="2.1"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+              )}
+
               {/* Peak Marker */}
               {peakIdx >= 0 && coords[peakIdx] && coords[peakIdx].v > 0 && (
                 <circle
@@ -462,6 +520,16 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
                       strokeWidth="1.5"
                     />
                   )}
+                  {hoveredTert && tertiarySeries && (
+                    <circle
+                      cx={hoveredTert.x}
+                      cy={hoveredTert.y}
+                      r="3.8"
+                      fill={tertiarySeries.color}
+                      stroke="#0f172a"
+                      strokeWidth="1.5"
+                    />
+                  )}
                 </g>
               )}
             </svg>
@@ -486,6 +554,14 @@ const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> = ({
                     <span className="w-2 h-2 rounded-full" style={{ backgroundColor: secondarySeries.color }} />
                     <span>
                       {secondarySeries.label}: {secondarySeries.formatValue(hoveredSec.v)}
+                    </span>
+                  </div>
+                )}
+                {tertiarySeries && hoveredTert && (
+                  <div className="flex items-center gap-2 font-bold mt-0.5" style={{ color: tertiarySeries.color }}>
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: tertiarySeries.color }} />
+                    <span>
+                      {tertiarySeries.label}: {tertiarySeries.formatValue(hoveredTert.v)}
                     </span>
                   </div>
                 )}
@@ -552,9 +628,13 @@ export const WebsiteResourceGraphs: React.FC<WebsiteResourceGraphsProps> = ({
 
   const cur = metrics?.current;
   const sum = metrics?.summary;
+  const vis = metrics?.visitors;
   const pts = metrics?.points || [];
   const procs = metrics?.processes || [];
   const hostRamMB = metrics?.host_ram_total_mb || 4096;
+  const totalClassifiedReqs = (vis?.human_requests ?? 0) + (vis?.bot_requests ?? 0);
+  const humanTrafficPct =
+    totalClassifiedReqs > 0 ? Math.round(((vis?.human_requests ?? 0) / totalClassifiedReqs) * 100) : 0;
 
   // Compact Overview Widget mode
   if (compact) {
@@ -627,7 +707,8 @@ export const WebsiteResourceGraphs: React.FC<WebsiteResourceGraphsProps> = ({
                 {cur?.processes ?? 0} <span className="text-xs font-normal text-slate-400">procs</span>
               </div>
               <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                Disk: {formatRAM(cur?.disk_mb ?? 0)} · {(cur?.req_per_min ?? 0).toFixed(0)} req/m
+                Disk: {formatRAM(cur?.disk_mb ?? 0)} · {(cur?.req_per_min ?? 0).toFixed(0)} req/m ·{' '}
+                <span className="text-emerald-400">{vis?.live_online ?? cur?.visitors ?? 0} live</span>
               </div>
             </div>
             <MiniSparkline values={pts.map((p) => p.req_per_min)} color="#f59e0b" width={88} height={36} />
@@ -796,12 +877,18 @@ export const WebsiteResourceGraphs: React.FC<WebsiteResourceGraphsProps> = ({
             </span>
             <span className="text-xs font-mono text-slate-400">req/min</span>
           </div>
-          <div className="text-[11px] font-mono text-slate-400 pt-1">
-            Bandwidth: <span className="text-slate-200">{(cur?.bandwidth_kbps ?? 0).toFixed(1)} KB/s</span>
+          <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 pt-1">
+            <span>
+              Bandwidth: <span className="text-slate-200">{(cur?.bandwidth_kbps ?? 0).toFixed(1)} KB/s</span>
+            </span>
+            <span className="inline-flex items-center gap-1 text-emerald-300 font-bold">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              {vis?.live_online ?? cur?.visitors ?? 0} live
+            </span>
           </div>
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
             <span>Disk Used: {formatRAM(cur?.disk_mb ?? 0)}</span>
-            <span className="text-violet-300">~{sum?.total_requests ?? 0} reqs</span>
+            <span className="text-violet-300">{vis?.unique_visitors ?? 0} unique ({range})</span>
           </div>
         </div>
       </div>
@@ -845,10 +932,10 @@ export const WebsiteResourceGraphs: React.FC<WebsiteResourceGraphsProps> = ({
         />
       </div>
 
-      {/* TRAFFIC & BANDWIDTH CORRELATION GRAPH */}
+      {/* TRAFFIC, BANDWIDTH & REAL VISITORS CORRELATION GRAPH */}
       <InteractiveAreaChart
         title="HTTP Traffic & Bandwidth Load"
-        subtitle="Correlate incoming Nginx request spikes with CPU and RAM consumption"
+        subtitle="Real human visitor count (bots filtered) correlated with Nginx requests & bandwidth"
         unit=""
         color="#f59e0b"
         gradientId={`req-grad-${domain.replace(/[^a-z0-9]/gi, '')}`}
@@ -864,6 +951,94 @@ export const WebsiteResourceGraphs: React.FC<WebsiteResourceGraphsProps> = ({
           getValue: (p) => p.bandwidth_kbps,
           formatValue: (v) => `${v.toFixed(1)} KB/s`,
         }}
+        tertiarySeries={{
+          label: 'Real Visitors',
+          color: '#10b981',
+          getValue: (p) => p.visitors ?? 0,
+          formatValue: (v) => `${Math.round(v)} online`,
+        }}
+        headerBanner={
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+            {/* Live Real Visitors Online */}
+            <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300/90 flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Live Visitors</span>
+                </div>
+                <div className="text-2xl font-extrabold font-mono text-emerald-400 leading-tight mt-0.5">
+                  {(vis?.live_online ?? cur?.visitors ?? 0).toLocaleString()}
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                  Active now (5m window)
+                </div>
+              </div>
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 shrink-0">
+                <Users className="w-4 h-4" />
+              </div>
+            </div>
+
+            {/* Unique Real Visitors in Selected Range */}
+            <div className="bg-cyan-500/5 border border-cyan-500/20 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-cyan-300/90">
+                  Unique Visitors ({range})
+                </div>
+                <div className="text-2xl font-extrabold font-mono text-white leading-tight mt-0.5">
+                  {(vis?.unique_visitors ?? 0).toLocaleString()}
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                  Today: <span className="text-cyan-300 font-bold">{(vis?.today_visitors ?? 0).toLocaleString()}</span> unique
+                </div>
+              </div>
+              <div className="w-9 h-9 rounded-xl bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400 shrink-0">
+                <Globe className="w-4 h-4" />
+              </div>
+            </div>
+
+            {/* Real Human Pageviews */}
+            <div className="bg-amber-500/5 border border-amber-500/20 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90">
+                  Real Pageviews
+                </div>
+                <div className="text-2xl font-extrabold font-mono text-amber-300 leading-tight mt-0.5">
+                  {(vis?.pageviews ?? 0).toLocaleString()}
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                  {(vis?.human_requests ?? 0).toLocaleString()} human reqs
+                </div>
+              </div>
+              <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0">
+                <Eye className="w-4 h-4" />
+              </div>
+            </div>
+
+            {/* Bots & Automated Traffic Filtered */}
+            <div className="bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Bots Filtered
+                </div>
+                <div className="text-2xl font-extrabold font-mono text-slate-200 leading-tight mt-0.5">
+                  {(vis?.bot_requests ?? 0).toLocaleString()}
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                  {totalClassifiedReqs > 0 ? (
+                    <>
+                      <span className="text-emerald-300 font-bold">{humanTrafficPct}%</span> real human traffic
+                    </>
+                  ) : (
+                    'No traffic in window'
+                  )}
+                </div>
+              </div>
+              <div className="w-9 h-9 rounded-xl bg-slate-800/80 border border-slate-700 flex items-center justify-center text-slate-400 shrink-0">
+                <Bot className="w-4 h-4" />
+              </div>
+            </div>
+          </div>
+        }
       />
 
       {/* ACTIVE PER-WEBSITE PROCESSES TABLE */}

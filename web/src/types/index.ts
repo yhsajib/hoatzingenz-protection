@@ -117,6 +117,76 @@ export interface HardeningConfig {
   banned_ips: string[];
 }
 
+export interface GitDeploymentConfig {
+  id?: number;
+  website_id?: number;
+  domain_name: string;
+  repo_url: string;
+  branch: string;
+  subdirectory?: string;
+  auth_type: 'public' | 'ssh' | 'token';
+  access_token?: string;
+  has_access_token?: boolean;
+  ssh_public_key?: string;
+  zero_downtime: boolean;
+  keep_releases: number;
+  auto_deploy: boolean;
+  webhook_secret?: string;
+  webhook_url?: string;
+  run_migrations: boolean;
+  run_npm_build: boolean;
+  run_optimize: boolean;
+  deploy_script?: string;
+  queue_worker_enabled?: boolean;
+  queue_connection?: string;
+  queue_name?: string;
+  scheduler_enabled?: boolean;
+  maintenance_mode?: boolean;
+  current_release?: string;
+  last_commit_hash?: string;
+  last_commit_msg?: string;
+  last_deploy_at?: string;
+  last_deploy_status?: string;
+}
+
+export interface GitDeploymentRecord {
+  id: number;
+  website_id: number;
+  domain_name: string;
+  trigger: 'manual' | 'webhook' | 'initial' | 'rollback' | string;
+  branch: string;
+  commit_hash?: string;
+  commit_message?: string;
+  author?: string;
+  release_id?: string;
+  status: 'queued' | 'running' | 'success' | 'failed' | 'rolled_back' | string;
+  log_output: string;
+  duration_ms: number;
+  started_at: string;
+  finished_at?: string;
+}
+
+export interface LaravelRelease {
+  release_id: string;
+  path: string;
+  is_current: boolean;
+  commit_hash?: string;
+  created_at: string;
+}
+
+export interface LaravelRuntimeStatus {
+  domain_name: string;
+  maintenance_mode: boolean;
+  scheduler_enabled: boolean;
+  scheduler_cron_id?: number;
+  queue_worker_enabled: boolean;
+  queue_worker_running: boolean;
+  queue_worker_pid?: number;
+  queue_connection: string;
+  queue_name: string;
+  queue_worker_log?: string;
+}
+
 export interface SecurityAuditLog {
   id: string;
   timestamp: string;

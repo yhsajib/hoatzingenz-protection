@@ -79,7 +79,8 @@ html.light .bg-slate-950\/75,
 html.light .bg-slate-950\/70,
 html.light .bg-slate-950\/60,
 html.light .bg-slate-950\/50,
-html.light .bg-slate-950\/40 {
+html.light .bg-slate-950\/40,
+html.light .bg-slate-950\/30 {
   background-color: #f8fafc !important;
 }
 
@@ -97,6 +98,7 @@ html.light .bg-slate-900\/95,
 html.light .bg-slate-900\/90,
 html.light .bg-slate-900\/85,
 html.light .bg-slate-900\/80,
+html.light .bg-slate-900\/75,
 html.light .bg-slate-900\/70,
 html.light .bg-slate-900\/60,
 html.light .bg-slate-900\/50,
@@ -159,7 +161,8 @@ html.light .hover\:bg-slate-800\/55:hover,
 html.light .hover\:bg-slate-800\/50:hover,
 html.light .hover\:bg-slate-800\/45:hover,
 html.light .hover\:bg-slate-800\/40:hover,
-html.light .hover\:bg-slate-800\/35:hover {
+html.light .hover\:bg-slate-800\/35:hover,
+html.light .hover\:bg-slate-800\/30:hover {
   background-color: #f1f5f9 !important;
 }
 

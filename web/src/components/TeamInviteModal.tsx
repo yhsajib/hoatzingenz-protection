@@ -100,6 +100,8 @@ export const TeamInviteModal: React.FC<TeamInviteModalProps> = ({
   const [usernameEdited, setUsernameEdited] = useState(false);
   const [email, setEmail] = useState('');
   const [role, setRole] = useState('developer');
+  const [canCreateSites, setCanCreateSites] = useState(true);
+  const [maxWebsites, setMaxWebsites] = useState(3);
 
   // Direct password fields
   const [password, setPassword] = useState('');
@@ -200,6 +202,8 @@ export const TeamInviteModal: React.FC<TeamInviteModalProps> = ({
             email: email.trim(),
             role,
             password,
+            can_create_sites: (role === 'developer' || role === 'operator') && canCreateSites,
+            max_websites: (role === 'developer' || role === 'operator') && canCreateSites ? Math.max(0, Number(maxWebsites) || 0) : 0,
           }),
         });
         const data = await res.json().catch(() => ({}));
@@ -557,13 +561,38 @@ export const TeamInviteModal: React.FC<TeamInviteModalProps> = ({
                   onChange={(e) => setRole(e.target.value)}
                   className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500/60 rounded-xl p-2.5 text-xs text-cyan-300 outline-none mt-1 cursor-pointer"
                 >
-                  <option value="developer">Developer (Websites, DBs, Files)</option>
-                  <option value="operator">Security Operator (WAF, Backups, Ops)</option>
+                  <option value="developer">Developer (Assigned Websites &amp; Limits)</option>
+                  <option value="operator">Security Operator (Assigned Websites &amp; Limits)</option>
                   <option value="admin">Super Admin (Full System Access)</option>
                   <option value="viewer">Viewer (Read-Only Audit)</option>
                 </select>
               </div>
             </div>
+
+            {mode === 'password' && (role === 'developer' || role === 'operator') && (
+              <div className="bg-slate-950/70 border border-cyan-500/25 rounded-xl p-3.5 space-y-2.5">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={canCreateSites}
+                    onChange={(e) => setCanCreateSites(e.target.checked)}
+                  />
+                  <span>Allow website creation</span>
+                </label>
+                {canCreateSites && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[11px] text-slate-400">Max websites limit (0 = unlimited):</span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={maxWebsites}
+                      onChange={(e) => setMaxWebsites(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
 
             {mode === 'password' ? (
               <div className="space-y-3 pt-1 border-t border-slate-800/80">

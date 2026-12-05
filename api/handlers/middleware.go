@@ -45,6 +45,11 @@ func isCodeOrAdminBodyEndpoint(path string) bool {
 		"/websites/terminal",
 		"/website/cli",
 		"/websites/cli",
+		"/websites/git",
+		"/websites/laravel/env",
+	}
+	if strings.HasPrefix(path, "/api/v1/webhooks/git/") {
+		return true
 	}
 	for _, s := range suffixes {
 		if strings.HasSuffix(path, s) {
@@ -197,7 +202,7 @@ func (h *APIHandler) AuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		authHeader := r.Header.Get("Authorization")
 		if strings.HasPrefix(authHeader, "Bearer ") {
 			tokenStr = strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-		} else if r.URL.Path == "/api/v1/events/stream" {
+		} else if r.URL.Path == "/api/v1/events/stream" || r.URL.Path == "/api/v1/websites/git/stream" {
 			tokenStr = strings.TrimSpace(r.URL.Query().Get("token"))
 		}
 

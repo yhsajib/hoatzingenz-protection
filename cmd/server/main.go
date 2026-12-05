@@ -167,6 +167,8 @@ func main() {
 	mux.HandleFunc("/api/v1/profile/password", apiHandler.AuthMiddleware(apiHandler.HandleProfilePassword))
 	mux.HandleFunc("/api/v1/profile/api-key/rotate", apiHandler.AuthMiddleware(apiHandler.HandleRotateAPIKey))
 	mux.HandleFunc("/api/v1/team/members", apiHandler.AuthMiddleware(apiHandler.HandleTeamMembers))
+	mux.HandleFunc("/api/v1/team/access", apiHandler.AuthMiddleware(apiHandler.HandleTeamAccess))
+	mux.HandleFunc("/api/v1/team/access/me", apiHandler.AuthMiddleware(apiHandler.HandleTeamAccessMe))
 	mux.HandleFunc("/api/v1/team/create", apiHandler.AuthMiddleware(apiHandler.HandleTeamCreate))
 	mux.HandleFunc("/api/v1/team/invite", apiHandler.AuthMiddleware(apiHandler.HandleTeamInvite))
 	mux.HandleFunc("/api/v1/team/invitations", apiHandler.AuthMiddleware(apiHandler.HandleTeamInvitations))
@@ -253,6 +255,19 @@ func main() {
 	mux.HandleFunc("/api/v1/websites/metrics/summary", apiHandler.AuthMiddleware(apiHandler.HandleWebsitesMetricsSummary))
 	mux.HandleFunc("/api/v1/website/metrics/summary", apiHandler.AuthMiddleware(apiHandler.HandleWebsitesMetricsSummary))
 
+	// Git-to-Laravel Direct Hosting, Releases, Webhooks & Runtime endpoints
+	mux.HandleFunc("/api/v1/websites/git", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteGit))
+	mux.HandleFunc("/api/v1/websites/git/deploy-key", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteGitDeployKey))
+	mux.HandleFunc("/api/v1/websites/git/deploy", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteGitDeploy))
+	mux.HandleFunc("/api/v1/websites/git/deployments", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteGitDeployments))
+	mux.HandleFunc("/api/v1/websites/git/stream", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteGitStream))
+	mux.HandleFunc("/api/v1/websites/git/releases", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteGitReleases))
+	mux.HandleFunc("/api/v1/websites/git/rollback", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteGitRollback))
+	mux.HandleFunc("/api/v1/websites/laravel/env", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteLaravelEnv))
+	mux.HandleFunc("/api/v1/websites/laravel/artisan", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteLaravelArtisan))
+	mux.HandleFunc("/api/v1/websites/laravel/runtime", apiHandler.AuthMiddleware(apiHandler.HandleWebsiteLaravelRuntime))
+	mux.HandleFunc("/api/v1/webhooks/git/", apiHandler.HandleGitWebhook)
+
 	// Supervisor, Migration, Notifications & DNS endpoints
 	mux.HandleFunc("/api/v1/apps/supervisor", apiHandler.AuthMiddleware(apiHandler.HandleAppSupervisor))
 	mux.HandleFunc("/api/v1/migration/start", apiHandler.AuthMiddleware(apiHandler.HandleMigration))
@@ -284,7 +299,7 @@ func main() {
 		fileServer.ServeHTTP(w, r)
 	})
 
-	serverHandler := handlers.SecurityHeadersMiddleware(mux)
+	serverHandler := handlers.SecurityHeadersMiddleware(apiHandler.ScopeGuard(mux))
 
 	listenAddr := fmt.Sprintf("%s:%s", *host, *port)
 	srv := &http.Server{

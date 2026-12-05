@@ -32,6 +32,7 @@ type APIHandler struct {
 	Store       *services.MemoryStore
 	DBStore     *services.DBStore
 	VHostEngine *services.VHostAutomationEngine
+	GitDeploy   *services.GitDeployEngine
 	ListenPort   string
 	MailManager  *services.MailServerManager
 	pending2FAMu sync.Mutex
@@ -39,10 +40,15 @@ type APIHandler struct {
 }
 
 func NewAPIHandler(store *services.MemoryStore, dbStore *services.DBStore, vhostEngine *services.VHostAutomationEngine) *APIHandler {
+	var gs services.GitStore = store
+	if dbStore != nil {
+		gs = dbStore
+	}
 	return &APIHandler{
 		Store:       store,
 		DBStore:     dbStore,
 		VHostEngine: vhostEngine,
+		GitDeploy:   services.NewGitDeployEngine(vhostEngine, gs),
 		MailManager: services.NewMailServerManager(),
 		ListenPort:  "8080",
 		pending2FA:  make(map[string]string),
@@ -388,6 +394,54 @@ func (h *APIHandler) DashboardStats(w http.ResponseWriter, r *http.Request) {
 		mailboxes = h.Store.GetMailboxes()
 	}
 
+	if sc := scopeFrom(r); sc != nil && !sc.Admin {
+		websites = filterWebsitesForScope(sc, websites)
+		activeWebsites := 0
+		for _, s := range websites {
+			if strings.EqualFold(s.Status, "active") {
+				activeWebsites++
+			}
+		}
+
+		scopedMailboxes := 0
+		for _, mb := range mailboxes {
+			if sc.mailDomainAllowed(addrDomain(mb.Address)) {
+				scopedMailboxes++
+			}
+		}
+
+		collector := services.GetSiteMetricsCollector()
+		allSummaries := collector.GetAllSiteSummaries()
+		scopedSummaries := make(map[string]services.WebsiteMiniMetrics, len(websites))
+		var totalCPU, totalRAMMB, totalDiskMB float64
+		totalProcs := 0
+		for _, s := range websites {
+			dom := strings.ToLower(strings.TrimSpace(s.DomainName))
+			if m, ok := allSummaries[dom]; ok {
+				scopedSummaries[dom] = m
+				totalCPU += m.CPUPercent
+				totalRAMMB += m.RAMMB
+				totalDiskMB += m.DiskMB
+				totalProcs += m.Processes
+			}
+		}
+
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"scoped":          true,
+			"total_websites":  len(websites),
+			"active_websites": activeWebsites,
+			"total_mailboxes": scopedMailboxes,
+			"site_resources": map[string]interface{}{
+				"cpu_percent": totalCPU,
+				"ram_mb":      totalRAMMB,
+				"disk_mb":     totalDiskMB,
+				"processes":   totalProcs,
+				"sites":       scopedSummaries,
+			},
+		})
+		return
+	}
+
 	activeWebsites := 0
 	for _, s := range websites {
 		if strings.EqualFold(s.Status, "active") {
@@ -404,6 +458,60 @@ func (h *APIHandler) DashboardStats(w http.ResponseWriter, r *http.Request) {
 
 	host := collectHostStats()
 	host["listen_port"] = h.ListenPort
+
+	// Attach rolling 1h & 24h host CPU & RAM averages for the Dashboard KPI cards
+	var cpuAvg1h, ramAvg1h, cpuAvg24h, cpuPeak24h, ramAvg24h, ramPeak24h float64
+	if h.DBStore != nil {
+		avgs := h.DBStore.GetHostMetricAverages()
+		if avgs.Samples1h > 0 {
+			cpuAvg1h = avgs.CPUAvg1h
+			ramAvg1h = avgs.RAMAvg1h
+		}
+		if avgs.Samples24h > 0 {
+			cpuAvg24h = avgs.CPUAvg24h
+			cpuPeak24h = avgs.CPUPeak24h
+			ramAvg24h = avgs.RAMAvg24h
+			ramPeak24h = avgs.RAMPeak24h
+			if avgs.Samples1h == 0 {
+				cpuAvg1h = avgs.CPUAvg24h
+				ramAvg1h = avgs.RAMAvg24h
+			}
+		}
+	}
+	// Fallback to live monitoring sparklines if server_metrics table has no recent rows yet
+	if cpuAvg1h == 0 && ramAvg1h == 0 {
+		sp := services.GetMonitoringService().GetSparklines()
+		if len(sp) > 0 {
+			var cSum, rSum, cMax, rMax float64
+			for _, p := range sp {
+				cSum += p.CPU
+				rSum += p.RAM
+				if p.CPU > cMax {
+					cMax = p.CPU
+				}
+				if p.RAM > rMax {
+					rMax = p.RAM
+				}
+			}
+			n := float64(len(sp))
+			cpuAvg1h = math.Round((cSum/n)*10) / 10
+			ramAvg1h = math.Round((rSum/n)*10) / 10
+			cpuAvg24h = cpuAvg1h
+			ramAvg24h = ramAvg1h
+			cpuPeak24h = math.Round(cMax*10) / 10
+			ramPeak24h = math.Round(rMax*10) / 10
+		}
+	}
+	host["cpu_avg_1h"] = cpuAvg1h
+	host["cpu_avg_24h"] = cpuAvg24h
+	host["cpu_peak_24h"] = cpuPeak24h
+	host["ram_avg_1h"] = ramAvg1h
+	host["ram_avg_24h"] = ramAvg24h
+	host["ram_peak_24h"] = ramPeak24h
+	if ramTotal, ok := host["ram_total_gb"].(float64); ok && ramTotal > 0 {
+		host["ram_avg_gb_1h"] = math.Round((ramAvg1h/100.0)*ramTotal*100) / 100
+		host["ram_avg_gb_24h"] = math.Round((ramAvg24h/100.0)*ramTotal*100) / 100
+	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"total_websites":        len(websites),
@@ -427,6 +535,7 @@ func (h *APIHandler) HandleWebsites(w http.ResponseWriter, r *http.Request) {
 		} else {
 			websites = h.Store.GetWebsites()
 		}
+		websites = filterWebsitesForScope(scopeFrom(r), websites)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"data": websites})
 
 	case http.MethodPost:
@@ -438,8 +547,28 @@ func (h *APIHandler) HandleWebsites(w http.ResponseWriter, r *http.Request) {
 
 		domain := strings.ToLower(strings.TrimSpace(req.DomainName))
 		if !services.ValidDomain(domain) {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid domain_name is required (e.g. mysite.com)"})
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid domain_name is required (e.g. mysite.com or sub.mysite.com)"})
 			return
+		}
+
+		// Validate Git deployment settings upfront if Deploy from Git is requested
+		if strings.TrimSpace(req.GitRepoURL) != "" {
+			if err := services.ValidateGitRepoURL(req.GitRepoURL); err != nil {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid git_repo_url: " + err.Error()})
+				return
+			}
+			if strings.TrimSpace(req.GitBranch) != "" {
+				if err := services.ValidateGitBranch(req.GitBranch); err != nil {
+					writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid git_branch: " + err.Error()})
+					return
+				}
+			}
+			if strings.TrimSpace(req.GitSubdirectory) != "" {
+				if err := services.ValidateSubdirectory(req.GitSubdirectory); err != nil {
+					writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid git_subdirectory: " + err.Error()})
+					return
+				}
+			}
 		}
 
 		req.DomainName = domain
@@ -626,15 +755,81 @@ func (h *APIHandler) HandleWebsites(w http.ResponseWriter, r *http.Request) {
 		var created models.Website
 		if h.DBStore != nil {
 			created = h.DBStore.AddWebsite(req)
+			if sc := scopeFrom(r); sc != nil && !sc.Admin {
+				_ = h.DBStore.AddSiteToTeamAccess(sc.User.Username, created.DomainName)
+			}
 		} else {
 			created = h.Store.AddWebsite(req)
 		}
 
-		writeJSON(w, http.StatusCreated, map[string]interface{}{
+		var gitDeployment *models.GitDeploymentRecord
+		var gitConfigResp *models.GitDeploymentConfig
+		if strings.TrimSpace(req.GitRepoURL) != "" {
+			if err := services.ValidateGitRepoURL(req.GitRepoURL); err == nil {
+				branch := strings.TrimSpace(req.GitBranch)
+				if branch == "" {
+					branch = "main"
+				}
+				authType := strings.ToLower(strings.TrimSpace(req.GitAuthType))
+				if authType == "" {
+					authType = "public"
+				}
+				isLaravel := strings.EqualFold(created.SiteType, "laravel")
+				runMig := isLaravel
+				if req.GitRunMigrations != nil {
+					runMig = *req.GitRunMigrations && isLaravel
+				}
+				gcfg := models.GitDeploymentConfig{
+					WebsiteID:       created.ID,
+					DomainName:      created.DomainName,
+					RepoURL:         strings.TrimSpace(req.GitRepoURL),
+					Branch:          branch,
+					Subdirectory:    strings.TrimSpace(req.GitSubdirectory),
+					AuthType:        authType,
+					AccessToken:     strings.TrimSpace(req.GitAccessToken),
+					ZeroDowntime:    req.GitZeroDowntime,
+					KeepReleases:    5,
+					AutoDeploy:      req.GitAutoDeploy,
+					WebhookSecret:   services.GenerateWebhookSecret(),
+					RunMigrations:   runMig,
+					RunNpmBuild:     req.GitRunNpmBuild,
+					RunOptimize:     isLaravel,
+					QueueConnection: "database",
+					QueueName:       "default",
+				}
+				if authType == "ssh" {
+					if keyPath, pubKey, kErr := services.GenerateDeployKey(created.DomainName); kErr == nil {
+						gcfg.SSHKeyPath = keyPath
+						gcfg.SSHPublicKey = pubKey
+						provisionSteps = append(provisionSteps, "Generated Ed25519 SSH deploy key (add public key to repository before deploying)")
+					}
+				}
+				if savedCfg, sErr := h.gitStore().SaveGitConfig(gcfg); sErr == nil {
+					san := sanitizeGitConfigForAPI(savedCfg, r)
+					gitConfigResp = &san
+					// Auto-trigger initial deployment immediately for public or token-authenticated repos
+					if authType != "ssh" {
+						if rec, dErr := h.gitEngine().TriggerDeploy(created, savedCfg, "initial"); dErr == nil {
+							gitDeployment = &rec
+							provisionSteps = append(provisionSteps, fmt.Sprintf("Triggered initial Git deployment #%d from %s (%s)", rec.ID, savedCfg.RepoURL, savedCfg.Branch))
+						}
+					}
+				}
+			}
+		}
+
+		resp := map[string]interface{}{
 			"data":            created,
 			"provision_steps": provisionSteps,
 			"message":         "Website " + domain + " created and provisioned successfully",
-		})
+		}
+		if gitDeployment != nil {
+			resp["git_deployment"] = gitDeployment
+		}
+		if gitConfigResp != nil {
+			resp["git_config"] = gitConfigResp
+		}
+		writeJSON(w, http.StatusCreated, resp)
 
 	case http.MethodDelete:
 		idStr := r.URL.Query().Get("id")
@@ -817,6 +1012,19 @@ func (h *APIHandler) HandleSecurityTelemetry(w http.ResponseWriter, r *http.Requ
 		}
 		if event.Source == "" {
 			event.Source = "go-agent"
+		}
+
+		// Suppress false-positive FIM file-change alerts while an authorized Git deployment is running
+		if inWindow, depDomain := services.IsPathInDeployWindow(event.TargetPath); inWindow {
+			et := strings.ToUpper(event.EventType)
+			if strings.Contains(et, "FIM") || strings.Contains(et, "FILE_") || strings.Contains(et, "MODIFIED") || strings.Contains(et, "CREATED") {
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"status":     "suppressed_deploy_window",
+					"domain":     depDomain,
+					"target":     event.TargetPath,
+				})
+				return
+			}
 		}
 
 		var recorded models.SecurityEvent
@@ -1243,84 +1451,7 @@ var (
 	}
 )
 
-// FTP Accounts API
-func (h *APIHandler) HandleFTPAccounts(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		var list []models.FTPAccount
-		if h.DBStore != nil {
-			list = h.DBStore.GetFTPAccounts()
-		} else if h.Store != nil {
-			list = h.Store.GetFTPAccounts()
-		}
-		if list == nil {
-			list = []models.FTPAccount{}
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{"data": list})
-
-	case http.MethodPost:
-		var req models.FTPAccount
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid payload"})
-			return
-		}
-		req.Username = strings.ToLower(strings.TrimSpace(req.Username))
-		req.DomainName = strings.ToLower(strings.TrimSpace(req.DomainName))
-		if !validFTPUserRe.MatchString(req.Username) || reservedSysUsers[req.Username] {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid or reserved FTP username (3-31 lowercase alphanumeric/underscore/hyphen chars)"})
-			return
-		}
-		if !services.ValidDomain(req.DomainName) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Valid domain_name is required"})
-			return
-		}
-		docRoot := services.SiteRootDir(req.DomainName)
-		req.Path = docRoot
-
-		if h.VHostEngine != nil && h.VHostEngine.Live() {
-			if out, err := exec.Command("useradd", "-d", docRoot, "-s", "/bin/false", req.Username).CombinedOutput(); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("Failed to create system FTP user: %v (%s)", err, strings.TrimSpace(string(out)))})
-				return
-			}
-		}
-
-		if h.DBStore != nil {
-			created, err := h.DBStore.AddFTPAccount(req)
-			if err != nil {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "Failed to save FTP account: " + err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusCreated, created)
-			return
-		}
-		if h.Store != nil {
-			writeJSON(w, http.StatusCreated, h.Store.AddFTPAccount(req))
-			return
-		}
-
-	case http.MethodDelete:
-		idStr := r.URL.Query().Get("id")
-		username := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("username")))
-		id, _ := strconv.ParseInt(idStr, 10, 64)
-
-		if username != "" {
-			if !validFTPUserRe.MatchString(username) || reservedSysUsers[username] {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Refusing to delete invalid or reserved system user"})
-				return
-			}
-			if h.VHostEngine != nil && h.VHostEngine.Live() {
-				_ = exec.Command("userdel", username).Run()
-			}
-			if h.DBStore != nil {
-				_ = h.DBStore.DeleteFTPAccount(username)
-			}
-		}
-		if h.Store != nil && id > 0 {
-			h.Store.DeleteFTPAccount(id)
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "success", "message": "FTP account deleted"})
-	}
-}
+// HandleFTPAccounts is implemented in ftp.go
 
 // Services Status & Management
 func (h *APIHandler) HandleServices(w http.ResponseWriter, r *http.Request) {
@@ -1370,8 +1501,10 @@ func (h *APIHandler) HandleWebsiteActions(w http.ResponseWriter, r *http.Request
 	}
 
 	var req struct {
-		Action string `json:"action"` // purge_cache, reload_fpm, restart_fpm, reload_nginx, ssl_renew, fix_permissions
-		Domain string `json:"domain"`
+		Action    string `json:"action"` // purge_cache, reload_fpm, restart_fpm, reload_nginx, ssl_renew, fix_permissions, reset_wp_password
+		Domain    string `json:"domain"`
+		AdminUser string `json:"admin_user,omitempty"`
+		AdminPass string `json:"admin_pass,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid request"})
@@ -1388,6 +1521,35 @@ func (h *APIHandler) HandleWebsiteActions(w http.ResponseWriter, r *http.Request
 	if site.DomainName == "" {
 		site.DomainName = domain
 		site.PHPVersion = "8.3"
+	}
+
+	if req.Action == "reset_wp_password" {
+		if site.DocumentRoot == "" {
+			site.DocumentRoot = services.SiteRootDir(domain)
+		}
+		newPass := strings.TrimSpace(req.AdminPass)
+		if len(newPass) < 8 {
+			newPass = services.GenerateSecurePassword(16)
+		}
+		targetUser := strings.TrimSpace(req.AdminUser)
+		if targetUser == "" {
+			targetUser = site.AdminUser
+		}
+		resolvedUser, err := services.ResetWPAdminPassword(site.DocumentRoot, targetUser, newPass)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if h.DBStore != nil {
+			_ = h.DBStore.UpdateWebsiteAdminCredentials(domain, resolvedUser, newPass)
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":     "success",
+			"message":    fmt.Sprintf("WordPress admin password updated for %s (%s)", domain, resolvedUser),
+			"admin_user": resolvedUser,
+			"admin_pass": newPass,
+		})
+		return
 	}
 
 	if req.Action == "deactivate" || req.Action == "suspend" {
@@ -2090,6 +2252,24 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			mailboxes = h.Store.GetMailboxes()
 		}
 
+		if sc := scopeFrom(r); sc != nil && !sc.Admin {
+			allowedDomains := make([]models.MailDomain, 0)
+			allowedIDs := map[int64]bool{}
+			for _, d := range domains {
+				if sc.mailDomainAllowed(d.Name) {
+					allowedDomains = append(allowedDomains, d)
+					allowedIDs[d.ID] = true
+				}
+			}
+			allowedBoxes := make([]models.Mailbox, 0)
+			for _, mb := range mailboxes {
+				if sc.mailDomainAllowed(addrDomain(mb.Address)) {
+					allowedBoxes = append(allowedBoxes, mb)
+				}
+			}
+			domains, mailboxes = allowedDomains, allowedBoxes
+		}
+
 		stack := h.MailManager.GetStatus()
 		serverIP := getDetectedServerIP()
 
@@ -2113,20 +2293,24 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 
-		webmailURL := ""
+		const defaultWebmailDomain = "webmail.hoatzinlabs.com"
 		cfg := h.MailManager.LoadConfig()
-		if cfg.WebmailURL != "" {
-			webmailURL = cfg.WebmailURL
-		} else if len(domains) > 0 {
-			webmailURL = fmt.Sprintf("https://webmail.%s", domains[0].Name)
+		webmailDomain := strings.TrimSpace(cfg.WebmailURL)
+		webmailDomain = strings.TrimPrefix(webmailDomain, "https://")
+		webmailDomain = strings.TrimPrefix(webmailDomain, "http://")
+		webmailDomain = strings.TrimRight(strings.ToLower(webmailDomain), "/")
+		if webmailDomain == "" || !services.ValidDomain(webmailDomain) {
+			webmailDomain = defaultWebmailDomain
 		}
+		webmailURL := "https://" + webmailDomain
 
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"domains":     domains,
-			"mailboxes":   enriched,
-			"webmail_url": webmailURL,
-			"server_ip":   serverIP,
-			"stack":       stack,
+			"domains":        domains,
+			"mailboxes":      enriched,
+			"webmail_url":    webmailURL,
+			"webmail_domain": webmailDomain,
+			"server_ip":      serverIP,
+			"stack":          stack,
 			"services": map[string]string{
 				"postfix":  stack.Postfix,
 				"dovecot":  stack.Dovecot,
@@ -2144,8 +2328,10 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 			Password     string `json:"password"`
 			QuotaMB      int64  `json:"quota_mb"`
 			MailboxID    int64  `json:"mailbox_id"`
-			MailHostname string `json:"mail_hostname"`
-			AdminEmail   string `json:"admin_email"`
+			MailHostname  string `json:"mail_hostname"`
+			AdminEmail    string `json:"admin_email"`
+			WebmailDomain string `json:"webmail_domain"`
+			WebmailURL    string `json:"webmail_url"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
@@ -2450,6 +2636,35 @@ func (h *APIHandler) HandleEmail(w http.ResponseWriter, r *http.Request) {
 					"mx":    dnsCheck.MXExpected,
 					"dkim":  dnsCheck.DKIMValue,
 				},
+			})
+
+		case "set_webmail_domain":
+			const defaultWebmailDomain = "webmail.hoatzinlabs.com"
+			raw := strings.TrimSpace(req.WebmailDomain)
+			if raw == "" {
+				raw = strings.TrimSpace(req.WebmailURL)
+			}
+			raw = strings.TrimPrefix(strings.ToLower(raw), "https://")
+			raw = strings.TrimPrefix(raw, "http://")
+			raw = strings.TrimRight(raw, "/")
+			if raw == "" {
+				raw = defaultWebmailDomain
+			}
+			if !services.ValidDomain(raw) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Valid webmail domain is required (e.g. webmail.hoatzinlabs.com)"})
+				return
+			}
+			cfg := h.MailManager.LoadConfig()
+			cfg.WebmailURL = "https://" + raw
+			if err := h.MailManager.SaveConfig(cfg); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to save webmail domain: " + err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":         "success",
+				"message":        "Webmail domain updated to " + raw,
+				"webmail_domain": raw,
+				"webmail_url":    cfg.WebmailURL,
 			})
 
 		default:

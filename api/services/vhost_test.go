@@ -109,3 +109,46 @@ func TestLaravelEnvDatabaseSelection(t *testing.T) {
 		t.Fatalf("expected commented DB_CONNECTION for none mode, got:\n%s", noneEnv)
 	}
 }
+
+func TestValidDomain(t *testing.T) {
+	valid := []string{
+		"example.com",
+		"sub.example.co.uk",
+		"my-site.io",
+		"app.local",
+		"laravel-api.test",
+		"a.co",
+		"xn--d1acufc.xn--p1ai",
+	}
+	for _, d := range valid {
+		if !ValidDomain(d) {
+			t.Errorf("expected ValidDomain(%q) to be true", d)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"localhost",
+		"singlelabel",
+		"192.168.1.1",
+		"foo.123",
+		"foo.c",
+		"foo..bar.com",
+		".example.com",
+		"example.com.",
+		"-bad.com",
+		"bad-.com",
+		"foo.-bar.com",
+		"foo.bar-.com",
+		"my_site.com",
+		"https://example.com",
+		"example.com/path",
+		"example.com:8080",
+		"has space.com",
+	}
+	for _, d := range invalid {
+		if ValidDomain(d) {
+			t.Errorf("expected ValidDomain(%q) to be false", d)
+		}
+	}
+}

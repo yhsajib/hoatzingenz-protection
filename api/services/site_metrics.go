@@ -24,6 +24,7 @@ type SiteMetricPoint struct {
 	ReqPerMin     float64 `json:"req_per_min"`
 	BandwidthKBps float64 `json:"bandwidth_kbps"`
 	DiskMB        float64 `json:"disk_mb"`
+	Visitors      int     `json:"visitors"`
 }
 
 // SiteProcessInfo describes a single live OS process belonging to a website.
@@ -45,6 +46,17 @@ type SiteMetricsSummary struct {
 	RAMPeakAt     int64   `json:"ram_peak_at"`
 	PeakProcesses int     `json:"peak_processes"`
 	TotalRequests int64   `json:"total_requests"`
+	PeakVisitors  int     `json:"peak_visitors"`
+}
+
+// VisitorStats holds real (non-bot) visitor analytics parsed from Nginx access logs.
+type VisitorStats struct {
+	LiveOnline     int   `json:"live_online"`
+	UniqueVisitors int   `json:"unique_visitors"`
+	Pageviews      int64 `json:"pageviews"`
+	HumanRequests  int64 `json:"human_requests"`
+	BotRequests    int64 `json:"bot_requests"`
+	TodayVisitors  int   `json:"today_visitors"`
 }
 
 // SiteMetricsResponse is returned by GET /api/v1/website/metrics.
@@ -55,6 +67,7 @@ type SiteMetricsResponse struct {
 	HostCPUCores   int                `json:"host_cpu_cores"`
 	Current        SiteMetricPoint    `json:"current"`
 	Summary        SiteMetricsSummary `json:"summary"`
+	Visitors       VisitorStats       `json:"visitors"`
 	Processes      []SiteProcessInfo  `json:"processes"`
 	Points         []SiteMetricPoint  `json:"points"`
 }
@@ -86,20 +99,28 @@ type diskCacheEntry struct {
 	at time.Time
 }
 
+type visitorCacheEntry struct {
+	stats      VisitorStats
+	minuteSets map[int64]map[string]struct{}
+	at         time.Time
+}
+
 // SiteMetricsCollector samples per-website CPU, RAM, processes, traffic, and disk usage.
 type SiteMetricsCollector struct {
-	mu           sync.RWMutex
-	db           *DBStore
-	memStore     *MemoryStore
-	prevPIDCPU   map[int]pidCPUSample
-	logTails     map[string]logTailState
-	diskCache    map[string]diskCacheEntry
-	liveProcs    map[string][]SiteProcessInfo
-	livePoints   map[string][]SiteMetricPoint // fallback in-memory ring buffer
-	hostRAMMB    float64
-	hostCPUCores int
-	stopCh       chan struct{}
-	started      bool
+	mu             sync.RWMutex
+	db             *DBStore
+	memStore       *MemoryStore
+	prevPIDCPU     map[int]pidCPUSample
+	logTails       map[string]logTailState
+	activeVisitors map[string]map[string]time.Time
+	visitorCache   map[string]visitorCacheEntry
+	diskCache      map[string]diskCacheEntry
+	liveProcs      map[string][]SiteProcessInfo
+	livePoints     map[string][]SiteMetricPoint // fallback in-memory ring buffer
+	hostRAMMB      float64
+	hostCPUCores   int
+	stopCh         chan struct{}
+	started        bool
 }
 
 var (
@@ -115,16 +136,18 @@ func InitSiteMetricsCollector(db *DBStore, mem *MemoryStore) *SiteMetricsCollect
 		return globalSiteMetrics
 	}
 	c := &SiteMetricsCollector{
-		db:           db,
-		memStore:     mem,
-		prevPIDCPU:   make(map[int]pidCPUSample),
-		logTails:     make(map[string]logTailState),
-		diskCache:    make(map[string]diskCacheEntry),
-		liveProcs:    make(map[string][]SiteProcessInfo),
-		livePoints:   make(map[string][]SiteMetricPoint),
-		hostRAMMB:    readHostTotalRAMMB(),
-		hostCPUCores: runtime.NumCPU(),
-		stopCh:       make(chan struct{}),
+		db:             db,
+		memStore:       mem,
+		prevPIDCPU:     make(map[int]pidCPUSample),
+		logTails:       make(map[string]logTailState),
+		activeVisitors: make(map[string]map[string]time.Time),
+		visitorCache:   make(map[string]visitorCacheEntry),
+		diskCache:      make(map[string]diskCacheEntry),
+		liveProcs:      make(map[string][]SiteProcessInfo),
+		livePoints:     make(map[string][]SiteMetricPoint),
+		hostRAMMB:      readHostTotalRAMMB(),
+		hostCPUCores:   runtime.NumCPU(),
+		stopCh:         make(chan struct{}),
 	}
 	globalSiteMetrics = c
 	c.Start()
@@ -137,14 +160,16 @@ func GetSiteMetricsCollector() *SiteMetricsCollector {
 	defer siteMetricsMu.Unlock()
 	if globalSiteMetrics == nil {
 		globalSiteMetrics = &SiteMetricsCollector{
-			prevPIDCPU:   make(map[int]pidCPUSample),
-			logTails:     make(map[string]logTailState),
-			diskCache:    make(map[string]diskCacheEntry),
-			liveProcs:    make(map[string][]SiteProcessInfo),
-			livePoints:   make(map[string][]SiteMetricPoint),
-			hostRAMMB:    readHostTotalRAMMB(),
-			hostCPUCores: runtime.NumCPU(),
-			stopCh:       make(chan struct{}),
+			prevPIDCPU:     make(map[int]pidCPUSample),
+			logTails:       make(map[string]logTailState),
+			activeVisitors: make(map[string]map[string]time.Time),
+			visitorCache:   make(map[string]visitorCacheEntry),
+			diskCache:      make(map[string]diskCacheEntry),
+			liveProcs:      make(map[string][]SiteProcessInfo),
+			livePoints:     make(map[string][]SiteMetricPoint),
+			hostRAMMB:      readHostTotalRAMMB(),
+			hostCPUCores:   runtime.NumCPU(),
+			stopCh:         make(chan struct{}),
 		}
 	}
 	return globalSiteMetrics
@@ -256,7 +281,7 @@ func (c *SiteMetricsCollector) collectDomains(domains []string) {
 			ramPct = (totalRAM / hostRAM) * 100.0
 		}
 
-		reqPerMin, bwKBps := c.measureNginxLogTraffic(d, now)
+		reqPerMin, bwKBps, liveVisitors := c.measureNginxLogTraffic(d, now)
 		diskMB := c.getCachedDiskMB(d, now)
 
 		pt := SiteMetricPoint{
@@ -268,6 +293,7 @@ func (c *SiteMetricsCollector) collectDomains(domains []string) {
 			ReqPerMin:     round2(reqPerMin),
 			BandwidthKBps: round2(bwKBps),
 			DiskMB:        round2(diskMB),
+			Visitors:      liveVisitors,
 		}
 
 		// Sort processes by RAM descending for UI display
@@ -321,6 +347,18 @@ func (c *SiteMetricsCollector) GetSiteMetrics(domain, rangeStr string) SiteMetri
 		c.mu.RUnlock()
 	}
 
+	now := time.Now()
+	visitorStats, minuteSets := c.computeNginxVisitorStats(d, normalizedRange, since, now)
+
+	// Backfill rolling 5-minute real visitor counts on historical points that predate visitor tracking
+	if len(minuteSets) > 0 && len(rawPoints) > 0 {
+		for i := range rawPoints {
+			if rawPoints[i].Visitors == 0 {
+				rawPoints[i].Visitors = countRollingVisitors(minuteSets, rawPoints[i].Timestamp, 5)
+			}
+		}
+	}
+
 	points := downsampleMetricPoints(rawPoints, maxPoints)
 
 	c.mu.RLock()
@@ -340,8 +378,14 @@ func (c *SiteMetricsCollector) GetSiteMetrics(domain, rangeStr string) SiteMetri
 	if len(rawPoints) > 0 {
 		current = rawPoints[len(rawPoints)-1]
 	}
+	if visitorStats.LiveOnline > current.Visitors {
+		current.Visitors = visitorStats.LiveOnline
+	}
 
 	summary := computeMetricsSummary(rawPoints)
+	if visitorStats.LiveOnline > summary.PeakVisitors {
+		summary.PeakVisitors = visitorStats.LiveOnline
+	}
 
 	return SiteMetricsResponse{
 		Domain:         d,
@@ -350,6 +394,7 @@ func (c *SiteMetricsCollector) GetSiteMetrics(domain, rangeStr string) SiteMetri
 		HostCPUCores:   hostCores,
 		Current:        current,
 		Summary:        summary,
+		Visitors:       visitorStats,
 		Processes:      procs,
 		Points:         points,
 	}
@@ -430,7 +475,7 @@ func downsampleMetricPoints(pts []SiteMetricPoint, maxPoints int) []SiteMetricPo
 		}
 		slice := pts[start:end]
 		var cpuSum, ramSum, ramPctSum, reqSum, bwSum, diskMax float64
-		var maxProcs int
+		var maxProcs, maxVisitors int
 		for _, p := range slice {
 			cpuSum += p.CPUPercent
 			ramSum += p.RAMMB
@@ -443,6 +488,9 @@ func downsampleMetricPoints(pts []SiteMetricPoint, maxPoints int) []SiteMetricPo
 			if p.DiskMB > diskMax {
 				diskMax = p.DiskMB
 			}
+			if p.Visitors > maxVisitors {
+				maxVisitors = p.Visitors
+			}
 		}
 		n := float64(len(slice))
 		out = append(out, SiteMetricPoint{
@@ -454,6 +502,7 @@ func downsampleMetricPoints(pts []SiteMetricPoint, maxPoints int) []SiteMetricPo
 			ReqPerMin:     round2(reqSum / n),
 			BandwidthKBps: round2(bwSum / n),
 			DiskMB:        round2(diskMax),
+			Visitors:      maxVisitors,
 		})
 	}
 	return out
@@ -479,6 +528,9 @@ func computeMetricsSummary(pts []SiteMetricPoint) SiteMetricsSummary {
 		}
 		if p.Processes > sum.PeakProcesses {
 			sum.PeakProcesses = p.Processes
+		}
+		if p.Visitors > sum.PeakVisitors {
+			sum.PeakVisitors = p.Visitors
 		}
 	}
 	n := float64(len(pts))
@@ -674,11 +726,11 @@ func readHostTotalRAMMB() float64 {
 	return 4096.0
 }
 
-func (c *SiteMetricsCollector) measureNginxLogTraffic(domain string, now time.Time) (reqPerMin float64, bwKBps float64) {
+func (c *SiteMetricsCollector) measureNginxLogTraffic(domain string, now time.Time) (reqPerMin float64, bwKBps float64, liveVisitors int) {
 	logPath := "/var/log/nginx/" + domain + "_access.log"
 	fi, err := os.Stat(logPath)
 	if err != nil {
-		return 0, 0
+		return 0, 0, c.pruneAndCountActiveVisitors(domain, now, nil)
 	}
 	size := fi.Size()
 
@@ -687,12 +739,12 @@ func (c *SiteMetricsCollector) measureNginxLogTraffic(domain string, now time.Ti
 	if !ok {
 		c.logTails[domain] = logTailState{offset: size, at: now}
 		c.mu.Unlock()
-		return 0, 0
+		return 0, 0, c.pruneAndCountActiveVisitors(domain, now, nil)
 	}
 	elapsed := now.Sub(prev.at).Seconds()
 	if elapsed <= 0 {
 		c.mu.Unlock()
-		return 0, 0
+		return 0, 0, c.pruneAndCountActiveVisitors(domain, now, nil)
 	}
 	startOffset := prev.offset
 	if size < startOffset {
@@ -703,16 +755,16 @@ func (c *SiteMetricsCollector) measureNginxLogTraffic(domain string, now time.Ti
 	c.mu.Unlock()
 
 	if size <= startOffset {
-		return 0, 0
+		return 0, 0, c.pruneAndCountActiveVisitors(domain, now, nil)
 	}
 
 	f, err := os.Open(logPath)
 	if err != nil {
-		return 0, 0
+		return 0, 0, c.pruneAndCountActiveVisitors(domain, now, nil)
 	}
 	defer f.Close()
 	if _, err := f.Seek(startOffset, 0); err != nil {
-		return 0, 0
+		return 0, 0, c.pruneAndCountActiveVisitors(domain, now, nil)
 	}
 
 	// Cap read to 2 MB per tick
@@ -723,30 +775,296 @@ func (c *SiteMetricsCollector) measureNginxLogTraffic(domain string, now time.Ti
 	buf := make([]byte, maxRead)
 	n, _ := f.Read(buf)
 	if n <= 0 {
-		return 0, 0
+		return 0, 0, c.pruneAndCountActiveVisitors(domain, now, nil)
 	}
 	lines := strings.Split(strings.TrimSpace(string(buf[:n])), "\n")
 	reqCount := 0
 	var bytesSent int64
+	var newHumanIPs []string
 	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
+		line = strings.TrimSpace(line)
+		if line == "" {
 			continue
 		}
 		reqCount++
-		// Standard Nginx combined format: ... "GET / HTTP/1.1" 200 12345 "..."
-		parts := strings.Split(line, "\"")
-		if len(parts) >= 3 {
-			statusAndBytes := strings.Fields(parts[2])
-			if len(statusAndBytes) >= 2 {
-				if b, err := strconv.ParseInt(statusAndBytes[1], 10, 64); err == nil {
-					bytesSent += b
+		entry, parsed := parseNginxAccessLine(line)
+		if parsed {
+			bytesSent += entry.bytesSent
+			if entry.ip != "" && !isBotOrAutomatedRequest(entry.userAgent, entry.path) {
+				newHumanIPs = append(newHumanIPs, entry.ip)
+			}
+		} else {
+			// Fallback byte extraction
+			parts := strings.Split(line, "\"")
+			if len(parts) >= 3 {
+				statusAndBytes := strings.Fields(parts[2])
+				if len(statusAndBytes) >= 2 {
+					if b, err := strconv.ParseInt(statusAndBytes[1], 10, 64); err == nil {
+						bytesSent += b
+					}
 				}
 			}
 		}
 	}
 	reqPerMin = (float64(reqCount) / elapsed) * 60.0
 	bwKBps = (float64(bytesSent) / 1024.0) / elapsed
-	return reqPerMin, bwKBps
+	liveVisitors = c.pruneAndCountActiveVisitors(domain, now, newHumanIPs)
+	return reqPerMin, bwKBps, liveVisitors
+}
+
+func (c *SiteMetricsCollector) pruneAndCountActiveVisitors(domain string, now time.Time, newIPs []string) int {
+	cutoff := now.Add(-5 * time.Minute)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.activeVisitors[domain]
+	if m == nil {
+		m = make(map[string]time.Time)
+		c.activeVisitors[domain] = m
+	}
+	for _, ip := range newIPs {
+		m[ip] = now
+	}
+	for ip, ts := range m {
+		if ts.Before(cutoff) {
+			delete(m, ip)
+		}
+	}
+	return len(m)
+}
+
+type parsedNginxLine struct {
+	ip        string
+	ts        int64
+	method    string
+	path      string
+	status    int
+	bytesSent int64
+	userAgent string
+}
+
+// parseNginxAccessLine parses standard Nginx combined log lines:
+// 1.2.3.4 - - [05/Dec/2026:04:23:49 +0000] "GET /contact/ HTTP/1.1" 200 15120 "https://..." "Mozilla/5.0 ..."
+func parseNginxAccessLine(line string) (parsedNginxLine, bool) {
+	var out parsedNginxLine
+	sp := strings.IndexByte(line, ' ')
+	if sp <= 0 {
+		return out, false
+	}
+	out.ip = line[:sp]
+
+	lb := strings.IndexByte(line, '[')
+	rb := strings.IndexByte(line, ']')
+	if lb > sp && rb > lb {
+		if t, err := time.Parse("02/Jan/2006:15:04:05 -0700", line[lb+1:rb]); err == nil {
+			out.ts = t.Unix()
+		}
+	}
+
+	parts := strings.Split(line, "\"")
+	if len(parts) < 3 {
+		return out, false
+	}
+	reqFields := strings.Fields(parts[1])
+	if len(reqFields) >= 2 {
+		out.method = reqFields[0]
+		out.path = reqFields[1]
+	}
+	statusAndBytes := strings.Fields(parts[2])
+	if len(statusAndBytes) >= 1 {
+		out.status, _ = strconv.Atoi(statusAndBytes[0])
+	}
+	if len(statusAndBytes) >= 2 {
+		out.bytesSent, _ = strconv.ParseInt(statusAndBytes[1], 10, 64)
+	}
+	if len(parts) >= 6 {
+		out.userAgent = parts[5]
+	}
+	return out, true
+}
+
+func isBotOrAutomatedRequest(ua, path string) bool {
+	lowerUA := strings.ToLower(strings.TrimSpace(ua))
+	if lowerUA == "" || lowerUA == "-" {
+		return true
+	}
+	botTokens := []string{
+		"bot", "crawler", "spider", "slurp", "scraper", "scrapy",
+		"jetpack", "wordpress.com", "wordpress/", "wp-cron",
+		"meta-webindexer", "facebookexternalhit", "twitterbot", "whatsapp",
+		"telegrambot", "discordbot", "slackbot", "linkedinbot", "applebot",
+		"bingpreview", "yandex", "baidu", "sogou", "duckduck", "petalbot",
+		"bytespider", "gptbot", "claudebot", "anthropic", "ahrefs", "semrush",
+		"mj12bot", "dotbot", "headless", "lighthouse", "pagespeed",
+		"pingdom", "uptimerobot", "statuscake", "monitor", "healthcheck",
+		"curl/", "wget/", "python-", "go-http-client", "libwww", "axios/",
+		"node-fetch", "okhttp", "java/", "apache-httpclient", "php/",
+		"security-txt", "zgrab", "censys", "shodan", "masscan", "nmap",
+		"nikto", "sqlmap", "nuclei", "check_http",
+	}
+	for _, tok := range botTokens {
+		if strings.Contains(lowerUA, tok) {
+			return true
+		}
+	}
+
+	lowerPath := strings.ToLower(path)
+	if q := strings.IndexByte(lowerPath, '?'); q >= 0 {
+		lowerPath = lowerPath[:q]
+	}
+	autoPaths := []string{
+		"/xmlrpc.php", "/wp-cron.php", "/wp-json/", "/robots.txt",
+		"/sitemap", "/.well-known/", "/.env", "/wp-login.php",
+	}
+	for _, ap := range autoPaths {
+		if strings.HasPrefix(lowerPath, ap) || strings.Contains(lowerPath, ap) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStaticAssetPath(path string) bool {
+	lowerPath := strings.ToLower(path)
+	if q := strings.IndexByte(lowerPath, '?'); q >= 0 {
+		lowerPath = lowerPath[:q]
+	}
+	staticExts := []string{
+		".css", ".js", ".mjs", ".map",
+		".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif", ".bmp",
+		".woff", ".woff2", ".ttf", ".eot", ".otf",
+		".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".zip", ".gz",
+	}
+	for _, ext := range staticExts {
+		if strings.HasSuffix(lowerPath, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// computeNginxVisitorStats scans the domain's Nginx access log(s) to compute accurate real (non-bot)
+// visitor counts, live online visitors (5m window), pageviews, and bot filtering stats.
+func (c *SiteMetricsCollector) computeNginxVisitorStats(domain, normalizedRange string, since int64, now time.Time) (VisitorStats, map[int64]map[string]struct{}) {
+	cacheKey := domain + "|" + normalizedRange
+	c.mu.RLock()
+	if cached, ok := c.visitorCache[cacheKey]; ok && now.Sub(cached.at) < 4*time.Second {
+		c.mu.RUnlock()
+		return cached.stats, cached.minuteSets
+	}
+	c.mu.RUnlock()
+
+	liveCutoff := now.Add(-5 * time.Minute).Unix()
+	todayStart := time.Date(now.UTC().Year(), now.UTC().Month(), now.UTC().Day(), 0, 0, 0, 0, time.UTC).Unix()
+	earliestNeeded := since
+	if todayStart < earliestNeeded {
+		earliestNeeded = todayStart
+	}
+	if liveCutoff < earliestNeeded {
+		earliestNeeded = liveCutoff
+	}
+
+	logFiles := []string{"/var/log/nginx/" + domain + "_access.log"}
+	// Include previous rotated log if the requested range extends before today
+	if since < todayStart {
+		logFiles = append([]string{"/var/log/nginx/" + domain + "_access.log.1"}, logFiles...)
+	}
+
+	liveOnlineIPs := make(map[string]struct{})
+	rangeIPs := make(map[string]struct{})
+	todayIPs := make(map[string]struct{})
+	minuteSets := make(map[int64]map[string]struct{})
+	var stats VisitorStats
+
+	const maxBytesPerFile = 5 << 20 // cap to last 5MB per log file
+
+	for _, logPath := range logFiles {
+		f, err := os.Open(logPath)
+		if err != nil {
+			continue
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			continue
+		}
+		if fi.Size() > maxBytesPerFile {
+			_, _ = f.Seek(fi.Size()-maxBytesPerFile, 0)
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 512*1024)
+		skippedPartial := fi.Size() > maxBytesPerFile
+		for sc.Scan() {
+			if skippedPartial {
+				skippedPartial = false
+				continue
+			}
+			line := sc.Text()
+			entry, ok := parseNginxAccessLine(line)
+			if !ok || entry.ts == 0 || entry.ts < earliestNeeded {
+				continue
+			}
+			isBot := isBotOrAutomatedRequest(entry.userAgent, entry.path)
+			if entry.ts >= since {
+				if isBot {
+					stats.BotRequests++
+				} else {
+					stats.HumanRequests++
+					if entry.ip != "" {
+						rangeIPs[entry.ip] = struct{}{}
+					}
+					if entry.method == "GET" && entry.status >= 200 && entry.status < 400 && !isStaticAssetPath(entry.path) {
+						stats.Pageviews++
+					}
+				}
+			}
+			if !isBot && entry.ip != "" {
+				if entry.ts >= liveCutoff {
+					liveOnlineIPs[entry.ip] = struct{}{}
+				}
+				if entry.ts >= todayStart {
+					todayIPs[entry.ip] = struct{}{}
+				}
+				if entry.ts >= since-300 {
+					minBucket := entry.ts / 60
+					ms := minuteSets[minBucket]
+					if ms == nil {
+						ms = make(map[string]struct{})
+						minuteSets[minBucket] = ms
+					}
+					ms[entry.ip] = struct{}{}
+				}
+			}
+		}
+		f.Close()
+	}
+
+	stats.LiveOnline = len(liveOnlineIPs)
+	stats.UniqueVisitors = len(rangeIPs)
+	stats.TodayVisitors = len(todayIPs)
+
+	c.mu.Lock()
+	c.visitorCache[cacheKey] = visitorCacheEntry{
+		stats:      stats,
+		minuteSets: minuteSets,
+		at:         now,
+	}
+	c.mu.Unlock()
+
+	return stats, minuteSets
+}
+
+func countRollingVisitors(minuteSets map[int64]map[string]struct{}, ts int64, windowMinutes int64) int {
+	endMin := ts / 60
+	startMin := endMin - windowMinutes + 1
+	uniq := make(map[string]struct{})
+	for m := startMin; m <= endMin; m++ {
+		if set, ok := minuteSets[m]; ok {
+			for ip := range set {
+				uniq[ip] = struct{}{}
+			}
+		}
+	}
+	return len(uniq)
 }
 
 func (c *SiteMetricsCollector) getCachedDiskMB(domain string, now time.Time) float64 {
@@ -783,9 +1101,9 @@ func (s *DBStore) SaveSiteMetric(domain string, pt SiteMetricPoint) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, _ = s.db.Exec(
-		`INSERT INTO site_metrics (domain, ts, cpu_percent, ram_mb, ram_percent, processes, req_per_min, bandwidth_kbps, disk_mb)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		domain, pt.Timestamp, pt.CPUPercent, pt.RAMMB, pt.RAMPercent, pt.Processes, pt.ReqPerMin, pt.BandwidthKBps, pt.DiskMB,
+		`INSERT INTO site_metrics (domain, ts, cpu_percent, ram_mb, ram_percent, processes, req_per_min, bandwidth_kbps, disk_mb, visitors)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		domain, pt.Timestamp, pt.CPUPercent, pt.RAMMB, pt.RAMPercent, pt.Processes, pt.ReqPerMin, pt.BandwidthKBps, pt.DiskMB, pt.Visitors,
 	)
 }
 
@@ -795,7 +1113,7 @@ func (s *DBStore) QuerySiteMetrics(domain string, since int64) []SiteMetricPoint
 	defer s.mu.RUnlock()
 
 	rows, err := s.db.Query(
-		`SELECT ts, cpu_percent, ram_mb, ram_percent, processes, req_per_min, bandwidth_kbps, disk_mb
+		`SELECT ts, cpu_percent, ram_mb, ram_percent, processes, req_per_min, bandwidth_kbps, disk_mb, visitors
 		 FROM site_metrics WHERE domain = ? AND ts >= ? ORDER BY ts ASC`,
 		domain, since,
 	)
@@ -807,7 +1125,7 @@ func (s *DBStore) QuerySiteMetrics(domain string, since int64) []SiteMetricPoint
 	pts := make([]SiteMetricPoint, 0, 128)
 	for rows.Next() {
 		var p SiteMetricPoint
-		if err := rows.Scan(&p.Timestamp, &p.CPUPercent, &p.RAMMB, &p.RAMPercent, &p.Processes, &p.ReqPerMin, &p.BandwidthKBps, &p.DiskMB); err == nil {
+		if err := rows.Scan(&p.Timestamp, &p.CPUPercent, &p.RAMMB, &p.RAMPercent, &p.Processes, &p.ReqPerMin, &p.BandwidthKBps, &p.DiskMB, &p.Visitors); err == nil {
 			pts = append(pts, p)
 		}
 	}

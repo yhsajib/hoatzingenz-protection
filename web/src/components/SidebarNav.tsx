@@ -35,6 +35,10 @@ export interface SidebarNavProps {
   username: string;
   onSelectTab: (tab: string) => void;
   onQuickAddWebsite: () => void;
+  /** When set, only these tab ids are shown (non-admin members). null/undefined = everything. */
+  allowedTabs?: string[] | null;
+  /** Whether the quick "+ New Website" button is shown. Defaults to !allowedTabs. */
+  canCreateWebsite?: boolean;
 }
 
 interface NavItem {
@@ -64,7 +68,10 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   username,
   onSelectTab,
   onQuickAddWebsite,
+  allowedTabs,
+  canCreateWebsite,
 }) => {
+  const showQuickAdd = canCreateWebsite !== undefined ? canCreateWebsite : !allowedTabs;
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('hz_sidebar_collapsed') === 'true';
@@ -261,10 +268,17 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     [activeTab, hasActiveManageSite, hasActiveManageDb, counts]
   );
 
+  const permittedSections = useMemo(() => {
+    if (!allowedTabs) return sections;
+    return sections
+      .map((sec) => ({ ...sec, items: sec.items.filter((item) => allowedTabs.includes(item.id)) }))
+      .filter((sec) => sec.items.length > 0);
+  }, [sections, allowedTabs]);
+
   const filteredSections = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return sections;
-    return sections
+    if (!q) return permittedSections;
+    return permittedSections
       .map((sec) => ({
         ...sec,
         items: sec.items.filter(
@@ -275,7 +289,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         ),
       }))
       .filter((sec) => sec.items.length > 0);
-  }, [sections, query]);
+  }, [permittedSections, query]);
 
   const badgeStyle = (tone: NavItem['badgeTone'], active: boolean) => {
     if (active && tone === 'cyan') return 'bg-cyan-500/25 text-cyan-200 border-cyan-400/40';
@@ -305,6 +319,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       <div className={`p-3 border-b border-slate-800/70 space-y-2.5 ${collapsed ? 'flex flex-col items-center' : ''}`}>
         {!collapsed ? (
           <>
+            {showQuickAdd && (
             <button
               onClick={onQuickAddWebsite}
               className="w-full bg-gradient-to-r from-cyan-500/20 to-indigo-500/20 hover:from-cyan-500/30 hover:to-indigo-500/30 text-cyan-200 hover:text-white border border-cyan-500/35 rounded-xl px-3 py-2 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-all shadow-sm shadow-cyan-500/10"
@@ -312,6 +327,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               <Plus className="w-3.5 h-3.5 text-cyan-400" />
               <span>New Website</span>
             </button>
+            )}
 
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -333,6 +349,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             </div>
           </>
         ) : (
+          showQuickAdd ? (
           <button
             onClick={onQuickAddWebsite}
             title="New Website"
@@ -340,6 +357,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           >
             <Plus className="w-4 h-4" />
           </button>
+          ) : null
         )}
       </div>
 

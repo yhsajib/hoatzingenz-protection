@@ -11,14 +11,20 @@ import {
 } from './services/api';
 import { AuthGate } from './components/common/AuthGate';
 import { TeamInviteModal, TeamCreateMode } from './components/TeamInviteModal';
+import { TeamAccessModal } from './components/TeamAccessModal';
+import { TeamRoleModal } from './components/TeamRoleModal';
+import { UserWebsiteDashboard } from './components/UserWebsiteDashboard';
+import { TeamMembersTable } from './components/TeamMembersTable';
 import { AcceptInvitePage } from './components/AcceptInvitePage';
 import { EmailWebmailTab } from './components/EmailWebmailTab';
+import { FTPAccountsTab, FTPMeta } from './components/FTPAccountsTab';
 import { PanelDomainTab } from './components/PanelDomainTab';
 import { ErrorAnalysisTab } from './components/ErrorAnalysisTab';
 import { FileManagerTab } from './components/FileManagerTab';
 import { WebsiteResourceGraphs, MiniSparkline, WebsiteMiniMetrics } from './components/WebsiteResourceGraphs';
 import { DatabaseUsersPanel, DatabaseUserItem, DatabaseGrantItem } from './components/DatabaseUsersPanel';
 import { WebsiteDatabaseSelector, SiteDbConfig } from './components/WebsiteDatabaseSelector';
+import { LaravelGitDeployTab } from './components/LaravelGitDeployTab';
 import { SidebarNav } from './components/SidebarNav';
 import { getStoredTheme, applyTheme, ThemeMode } from './utils/theme';
 import React, { useEffect, useRef, useState } from 'react';
@@ -38,6 +44,7 @@ import {
   Clock,
   Cloud,
   Code,
+  GitBranch,
   Copy,
   Cpu,
   Database,
@@ -745,6 +752,7 @@ export default function App() {
   const [websites, setWebsites] = useState<Website[]>([]);
   const [databases, setDatabases] = useState<DatabaseItem[]>([]);
   const [ftpAccounts, setFtpAccounts] = useState<FTPAccount[]>([]);
+  const [ftpMeta, setFtpMeta] = useState<FTPMeta | null>(null);
   const [services, setServices] = useState<SystemService[]>([]);
   const [securityEvents, setSecurityEvents] = useState<SecurityEvent[]>([]);
   const [errorDiagnostics, setErrorDiagnostics] = useState<ErrorDiagnostic[]>([]);
@@ -799,13 +807,32 @@ export default function App() {
   const [provisionLogs, setProvisionLogs] = useState<string[]>([]);
   const [provisionError, setProvisionError] = useState<string | null>(null);
 
-  const openAddWebsiteModal = () => {
-    setIsProvisioningWebsite(false);
-    setProvisionProgress(0);
-    setProvisionStep(0);
-    setProvisionStepText('');
-    setProvisionLogs([]);
-    setProvisionError(null);
+  const DOMAIN_NAME_REGEX = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$/;
+  const isValidDomainName = (raw: string): boolean => {
+    const cleaned = raw.toLowerCase().trim();
+    return cleaned.length > 0 && cleaned.length <= 253 && !cleaned.includes('..') && DOMAIN_NAME_REGEX.test(cleaned);
+  };
+  const isValidGitRepoUrl = (raw: string): boolean => {
+    const u = raw.trim();
+    if (!u || u.length > 512 || u.startsWith('-')) return false;
+    if (/[\s;|&$`'"<>()[\]{}\\]/.test(u)) return false;
+    const lower = u.toLowerCase();
+    return lower.startsWith('https://') || lower.startsWith('http://') || lower.startsWith('ssh://') || u.startsWith('git@');
+  };
+
+  const resetAddWebsiteForm = () => {
+    setNewDomain('');
+    setNewPhp('8.3');
+    setNewStack('wordpress');
+    setNewAppPort(3000);
+    setNewSsl(true);
+    setNewSiteTitle('');
+    setNewAdminUser('wpadmin');
+    setNewAdminPass(generateSecureClientPassword(18));
+    setNewAdminEmail('');
+    setNewSiteDbName('');
+    setNewSiteDbUser('');
+    setNewSiteDbPass(generateSecureClientPassword(18));
     setSiteDbConfig({
       mode: 'new',
       engine: 'mysql',
@@ -820,6 +847,31 @@ export default function App() {
       userHost: 'localhost',
       privileges: 'ALL PRIVILEGES',
     });
+    setNewAppKey(generateLaravelAppKey());
+    setNewNodeVersion('20.x');
+    setNewPythonVersion('3.12');
+    setNewEntryScript('app.js');
+    setNewProcessManager('systemd');
+    setNewDeployFromGit(false);
+    setNewGitRepoUrl('');
+    setNewGitBranch('main');
+    setNewGitAuthType('public');
+    setNewGitAccessToken('');
+    setNewGitSubdirectory('');
+    setNewGitZeroDowntime(true);
+    setNewGitAutoDeploy(true);
+    setNewGitRunMigrations(true);
+    setNewGitRunNpmBuild(false);
+  };
+
+  const openAddWebsiteModal = () => {
+    setIsProvisioningWebsite(false);
+    setProvisionProgress(0);
+    setProvisionStep(0);
+    setProvisionStepText('');
+    setProvisionLogs([]);
+    setProvisionError(null);
+    resetAddWebsiteForm();
     setShowAddWebsiteModal(true);
     // Refresh both databases and database users so website creation selectors are always live
     refreshDatabasesAndUsers();
@@ -858,7 +910,19 @@ export default function App() {
   const [backupsList, setBackupsList] = useState<any[]>([]);
   const [isBackupLoading, setIsBackupLoading] = useState<boolean>(false);
   const [isBackupCreating, setIsBackupCreating] = useState<boolean>(false);
-  const [siteManageSubTab, setSiteManageSubTab] = useState<'overview' | 'metrics' | 'production_config' | 'ssl' | 'files' | 'security' | 'logs' | 'cron' | 'backups'>('overview');
+  const [siteManageSubTab, setSiteManageSubTab] = useState<'overview' | 'git_deploy' | 'metrics' | 'production_config' | 'ssl' | 'files' | 'security' | 'logs' | 'cron' | 'backups'>('overview');
+
+  // Deploy from Git Website Creation Wizard State (supported for all stacks)
+  const [newDeployFromGit, setNewDeployFromGit] = useState<boolean>(false);
+  const [newGitRepoUrl, setNewGitRepoUrl] = useState<string>('');
+  const [newGitBranch, setNewGitBranch] = useState<string>('main');
+  const [newGitAuthType, setNewGitAuthType] = useState<'public' | 'ssh' | 'token'>('public');
+  const [newGitAccessToken, setNewGitAccessToken] = useState<string>('');
+  const [newGitSubdirectory, setNewGitSubdirectory] = useState<string>('');
+  const [newGitZeroDowntime, setNewGitZeroDowntime] = useState<boolean>(true);
+  const [newGitAutoDeploy, setNewGitAutoDeploy] = useState<boolean>(true);
+  const [newGitRunMigrations, setNewGitRunMigrations] = useState<boolean>(true);
+  const [newGitRunNpmBuild, setNewGitRunNpmBuild] = useState<boolean>(false);
   const [siteMetricsSummary, setSiteMetricsSummary] = useState<Record<string, WebsiteMiniMetrics>>({});
 
   // Site Sub-Module Data States
@@ -882,6 +946,7 @@ export default function App() {
     return !!token && loggedOut !== 'true';
   });
   const [loginUser, setLoginUser] = useState('');
+  const [myAccess, setMyAccess] = useState<any | null>(null);
   const [siteCronJobs, setSiteCronJobs] = useState<CronJob[]>([]);
   const [newCronSchedule, setNewCronSchedule] = useState('*/15 * * * *');
   const [newCronCmd, setNewCronCmd] = useState('');
@@ -1328,6 +1393,25 @@ export default function App() {
 
   const API_BASE = '';
 
+  // Non-admin members only get the areas delegated to them (enforced server-side too)
+  const isScopedUser = (myAccess && myAccess.is_admin === false) || !!(stats as any)?.scoped;
+  const canCreateWebsite = !isScopedUser || (!!myAccess?.can_create_sites && myAccess?.role !== 'viewer');
+  const maxWebsitesLimit: number = isScopedUser ? (myAccess?.max_websites || 0) : 0;
+  const siteLimitReached = isScopedUser && canCreateWebsite && maxWebsitesLimit > 0 && websites.length >= maxWebsitesLimit;
+  const allowedTabs: string[] | null =
+    isScopedUser
+      ? ['dashboard', 'websites', 'profile', ...(myAccess?.mail?.enabled ? ['email'] : [])]
+      : null;
+
+  useEffect(() => {
+    if (allowedTabs && !allowedTabs.includes(activeTab)) {
+      setActiveTab('dashboard');
+      setActiveManageSite(null);
+      setActiveManageDb(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myAccess, activeTab]);
+
   const showToast = (msg: string) => {
     setActionSuccessMsg(msg);
     setTimeout(() => setActionSuccessMsg(null), 4000);
@@ -1357,6 +1441,10 @@ export default function App() {
         }
       })
       .catch(() => null);
+    fetch(`${API_BASE}/api/v1/team/access/me`, { headers: getHeaders() })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((d) => setMyAccess(d))
+      .catch(() => null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoggedIn]);
 
@@ -1379,6 +1467,7 @@ export default function App() {
       if (Array.isArray(sitesRes?.data)) setWebsites(sitesRes.data);
       if (Array.isArray(dbRes?.data)) setDatabases(dbRes.data);
       if (Array.isArray(ftpRes?.data)) setFtpAccounts(ftpRes.data);
+      if (ftpRes?.meta) setFtpMeta(ftpRes.meta);
       if (Array.isArray(srvRes?.data)) setServices(srvRes.data);
       if (Array.isArray(secRes?.data)) setSecurityEvents(secRes.data);
 
@@ -1470,6 +1559,8 @@ export default function App() {
   const [teamMembers, setTeamMembers] = useState<any[]>([]);
   const [teamLoading, setTeamLoading] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [accessMember, setAccessMember] = useState<any | null>(null);
+  const [roleMember, setRoleMember] = useState<any | null>(null);
   const [inviteName, setInviteName] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteMode, setInviteMode] = useState<TeamCreateMode>('password');
@@ -1630,9 +1721,10 @@ export default function App() {
     }
   }, [isLoggedIn, activeManageSite, siteManageSubTab]);
 
-  // Poll live CPU/RAM mini-metrics for all websites while on Websites tab
+  // Poll live CPU/RAM mini-metrics for websites while on Websites tab (or scoped user Dashboard)
   useEffect(() => {
-    if (!isLoggedIn || activeTab !== 'websites' || activeManageSite) return;
+    if (!isLoggedIn || activeManageSite) return;
+    if (activeTab !== 'websites' && !(activeTab === 'dashboard' && isScopedUser)) return;
     const loadSummary = () => {
       fetch(`${API_BASE}/api/v1/websites/metrics/summary`, { headers: getHeaders() })
         .then((r) => (r.ok ? r.json() : null))
@@ -1644,7 +1736,7 @@ export default function App() {
     loadSummary();
     const timer = setInterval(loadSummary, 5000);
     return () => clearInterval(timer);
-  }, [isLoggedIn, activeTab, activeManageSite]);
+  }, [isLoggedIn, activeTab, activeManageSite, isScopedUser]);
 
   // Open Manage Console for site
   const openManageSiteConsole = async (site: Website, initialTab: 'overview' | 'metrics' = 'overview') => {
@@ -2008,13 +2100,25 @@ export default function App() {
 
   const handleCreateWebsite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newDomain) return;
-
-    // Sanitize domain: strip protocol, trailing paths, colons/ports and spaces
-    const domainClean = newDomain.toLowerCase().trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '').trim();
-    if (!domainClean || !/^[a-z0-9]([a-z0-9.\-]*[a-z0-9])?$/.test(domainClean)) {
-      showToast('Please enter a valid domain name (e.g. mysite.com or app.local)');
+    const domainClean = newDomain.toLowerCase().trim();
+    if (!isValidDomainName(domainClean)) {
+      showToast('Please enter a valid domain name (e.g. mysite.com or sub.mysite.com, without http:// or paths)');
       return;
+    }
+
+    if (newDeployFromGit) {
+      if (!newGitRepoUrl.trim()) {
+        showToast('Please enter a Git repository URL or switch to Fresh Setup.');
+        return;
+      }
+      if (!isValidGitRepoUrl(newGitRepoUrl)) {
+        showToast('Please enter a valid Git repository URL starting with https://, ssh://, or git@');
+        return;
+      }
+      if (newGitAuthType === 'token' && !newGitAccessToken.trim()) {
+        showToast('Please enter a Personal Access Token (PAT) for token-authenticated Git repositories.');
+        return;
+      }
     }
 
     const baseDocRoot = `/var/www/html/${domainClean}`;
@@ -2104,8 +2208,8 @@ export default function App() {
       }
     }
 
-    const adminUserClean = newAdminUser.trim() || 'admin_wp';
-    const adminPassClean = newAdminPass.trim() || `Wp#${Math.floor(1000 + Math.random() * 9000)}!Pass`;
+    const adminUserClean = newStack === 'wordpress' ? (newAdminUser.trim() || 'wpadmin') : '';
+    const adminPassClean = newStack === 'wordpress' ? (newAdminPass.trim() || `Wp#${Math.floor(1000 + Math.random() * 9000)}!Pass`) : '';
     const adminEmailClean = newAdminEmail.trim() || `admin@${domainClean}`;
 
     const nginxCfg = generateNginxConfig(domainClean, baseDocRoot, newStack, newPhp, newAppPort);
@@ -2168,6 +2272,19 @@ export default function App() {
       systemd_content: systemdCfg,
       fpm_pool_content: fpmCfg,
       deploy_script_content: deployCfg,
+      ...(newDeployFromGit && newGitRepoUrl.trim()
+        ? {
+            git_repo_url: newGitRepoUrl.trim(),
+            git_branch: newGitBranch.trim() || 'main',
+            git_auth_type: newGitAuthType,
+            git_access_token: newGitAuthType === 'token' ? newGitAccessToken.trim() : '',
+            git_subdirectory: newGitSubdirectory.trim(),
+            git_zero_downtime: newGitZeroDowntime,
+            git_auto_deploy: newGitAutoDeploy,
+            git_run_migrations: newStack === 'laravel' ? newGitRunMigrations : false,
+            git_run_npm_build: newGitRunNpmBuild,
+          }
+        : {}),
       php_settings: { memory_limit: '256M', upload_max_filesize: '64M', max_execution_time: 300, display_errors: false, opcache_enabled: true },
       security: { domain_name: domainClean, waf_enabled: true, block_sqli: true, block_xss: true, force_https: true, hsts_enabled: true, hotlink_protection: true, basic_auth_enabled: false },
     };
@@ -2239,7 +2356,7 @@ export default function App() {
 
       setTimeout(() => {
         setIsProvisioningWebsite(false);
-        setNewDomain('');
+        resetAddWebsiteForm();
         setShowAddWebsiteModal(false);
         setShowSiteReadyModal(true);
         setActiveConfigTab('nginx');
@@ -2859,6 +2976,8 @@ export default function App() {
             teamMembers: teamMembers.length,
           }}
           username={loginUser || 'admin'}
+          allowedTabs={allowedTabs}
+          canCreateWebsite={canCreateWebsite && !siteLimitReached}
           onSelectTab={(tab) => {
             setActiveTab(tab as any);
             setActiveManageSite(null);
@@ -2984,6 +3103,7 @@ export default function App() {
               <div className="flex border-b border-slate-800 space-x-2 overflow-x-auto pb-1">
                 {[
                   { id: 'overview', label: 'Overview & VHost', icon: Settings },
+                  { id: 'git_deploy', label: activeManageSite.site_type === 'laravel' ? 'Git & Laravel Deploy' : 'Git Deploy', icon: GitBranch },
                   { id: 'metrics', label: 'Resource Graphs', icon: Activity },
                   { id: 'production_config', label: 'Production Config & Details', icon: Code },
                   { id: 'ssl', label: 'SSL & HTTPS', icon: Lock },
@@ -3011,6 +3131,16 @@ export default function App() {
                   );
                 })}
               </div>
+
+              {/* Sub-Tab: GIT & LARAVEL DEPLOY */}
+              {siteManageSubTab === 'git_deploy' && (
+                <LaravelGitDeployTab
+                  domain={activeManageSite.domain_name}
+                  siteType={activeManageSite.site_type}
+                  readOnly={myAccess?.role === 'viewer'}
+                  showToast={showToast}
+                />
+              )}
 
               {/* Sub-Tab: PRODUCTION CONFIG & CREDENTIALS (CloudPanel style) */}
               {siteManageSubTab === 'production_config' && (
@@ -3050,39 +3180,128 @@ export default function App() {
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                    {activeManageSite.site_type === 'wordpress' ? (
                     <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3">
                       <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center justify-between">
-                        <span>Admin Access Credentials</span>
+                        <span>WP Admin Credentials</span>
                         <span className="text-cyan-400 text-[10px] font-mono">{activeManageSite.site_type.toUpperCase()}</span>
                       </h4>
                       <div className="space-y-2 text-xs font-mono">
                         <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex items-center justify-between">
                           <div>
                             <div className="text-[10px] text-slate-500">Username</div>
-                            <div className="text-slate-200 font-bold">{activeManageSite.admin_user || 'admin_wp'}</div>
+                            <div className="text-slate-200 font-bold">{activeManageSite.admin_user || 'wpadmin'}</div>
                           </div>
                           <button
-                            onClick={() => handleCopyText(activeManageSite.admin_user || 'admin_wp', 'Admin User')}
+                            onClick={() => handleCopyText(activeManageSite.admin_user || 'wpadmin', 'Admin User')}
                             className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
                           >
                             {copiedField === 'Admin User' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
                           </button>
                         </div>
 
-                        <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex items-center justify-between">
-                          <div>
+                        <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
                             <div className="text-[10px] text-slate-500">Password</div>
-                            <div className="text-amber-400 font-bold">{activeManageSite.admin_pass || '—'}</div>
+                            <div className="text-amber-400 font-bold truncate">{activeManageSite.admin_pass || 'Not stored yet'}</div>
                           </div>
-                          <button
-                            onClick={() => activeManageSite.admin_pass && handleCopyText(activeManageSite.admin_pass, 'Admin Password')}
-                            className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
-                          >
-                            {copiedField === 'Admin Password' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {activeManageSite.admin_pass ? (
+                              <button
+                                onClick={() => handleCopyText(activeManageSite.admin_pass!, 'Admin Password')}
+                                className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
+                                title="Copy Admin Password"
+                              >
+                                {copiedField === 'Admin Password' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                              </button>
+                            ) : null}
+                            {activeManageSite.site_type === 'wordpress' && myAccess?.role !== 'viewer' && (
+                              <button
+                                onClick={async () => {
+                                  if (activeManageSite.admin_pass && !confirm(`Reset WordPress admin password for ${activeManageSite.domain_name}?`)) return;
+                                  try {
+                                    const res = await fetch(`${API_BASE}/api/v1/websites/actions`, {
+                                      method: 'POST',
+                                      headers: getHeaders(true),
+                                      body: JSON.stringify({ action: 'reset_wp_password', domain: activeManageSite.domain_name }),
+                                    });
+                                    const d = await res.json().catch(() => ({}));
+                                    if (!res.ok) {
+                                      showToast(`Error: ${d.error || res.statusText}`);
+                                      return;
+                                    }
+                                    setActiveManageSite((prev) =>
+                                      prev ? { ...prev, admin_user: d.admin_user || prev.admin_user, admin_pass: d.admin_pass || prev.admin_pass } : prev
+                                    );
+                                    setWebsites((prev) =>
+                                      prev.map((w) =>
+                                        w.domain_name === activeManageSite.domain_name
+                                          ? { ...w, admin_user: d.admin_user || w.admin_user, admin_pass: d.admin_pass || w.admin_pass }
+                                          : w
+                                      )
+                                    );
+                                    if (d.admin_pass) {
+                                      handleCopyText(d.admin_pass, 'Admin Password');
+                                    }
+                                    showToast(d.message || 'WordPress admin password updated & copied!');
+                                  } catch (err: any) {
+                                    showToast(`Error: ${err?.message || 'Network error'}`);
+                                  }
+                                }}
+                                className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 font-sans text-[10px] font-bold cursor-pointer whitespace-nowrap"
+                                title={activeManageSite.admin_pass ? 'Generate a new WordPress admin password' : 'Generate & set a new WordPress admin password'}
+                              >
+                                {activeManageSite.admin_pass ? 'Reset' : 'Generate & Set'}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     </div>
+                    ) : (
+                    <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3">
+                      <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center justify-between">
+                        <span>{activeManageSite.site_type === 'laravel' ? 'Laravel Application' : 'Application Runtime'}</span>
+                        <span className="text-rose-400 text-[10px] font-mono">{activeManageSite.site_type.toUpperCase()}</span>
+                      </h4>
+                      <div className="space-y-2 text-xs font-mono">
+                        <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[10px] text-slate-500">Document Root</div>
+                            <div className="text-slate-200 font-bold truncate">
+                              {activeManageSite.site_type === 'laravel' && !activeManageSite.document_root?.endsWith('/public')
+                                ? `${activeManageSite.document_root}/public`
+                                : activeManageSite.document_root}
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => handleCopyText(
+                              activeManageSite.site_type === 'laravel' && !activeManageSite.document_root?.endsWith('/public')
+                                ? `${activeManageSite.document_root}/public`
+                                : activeManageSite.document_root,
+                              'Document Root'
+                            )}
+                            className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer shrink-0"
+                          >
+                            {copiedField === 'Document Root' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                          </button>
+                        </div>
+
+                        <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800/80 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[10px] text-slate-500">{activeManageSite.site_type === 'laravel' ? 'Runtime & Storage' : 'Runtime'}</div>
+                            <div className="text-emerald-400 font-bold truncate">
+                              {activeManageSite.site_type === 'laravel'
+                                ? `PHP ${activeManageSite.php_version || '8.3'}-FPM · public/storage linked`
+                                : activeManageSite.php_version
+                                  ? `PHP ${activeManageSite.php_version}`
+                                  : `Port ${activeManageSite.app_port || 3000}`}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    )}
 
                     <div className="bg-slate-900/80 border border-slate-800 p-5 rounded-2xl space-y-3">
                       <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center justify-between">
@@ -3977,7 +4196,28 @@ export default function App() {
           )}
 
           {/* DASHBOARD TAB (OVERALL SERVER DETAILS & SYSTEM HEALTH) */}
-          {activeTab === 'dashboard' && !activeManageSite && (
+          {activeTab === 'dashboard' && !activeManageSite && isScopedUser && (
+            <UserWebsiteDashboard
+              websites={websites}
+              siteMetricsSummary={siteMetricsSummary}
+              stats={stats}
+              myAccess={myAccess}
+              loading={loading}
+              onRefresh={async () => {
+                await fetchData();
+                showToast('Refreshed your website resources!');
+              }}
+              onOpenWebsitesTab={() => setActiveTab('websites')}
+              onOpenEmailTab={() => setActiveTab('email')}
+              onManageSite={(site, initialTab) => openManageSiteConsole(site, initialTab)}
+              onCreateWebsite={() => {
+                setActiveTab('websites');
+                openAddWebsiteModal();
+              }}
+            />
+          )}
+
+          {activeTab === 'dashboard' && !activeManageSite && !isScopedUser && (myAccess !== null || !!(stats as any)?.host_stats) && (
             <div className="space-y-6 animate-fade-in">
               {/* Header Banner */}
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-gradient-to-r from-slate-900/90 via-slate-900/80 to-slate-950 p-6 rounded-2xl border border-slate-800/80 shadow-2xl backdrop-blur-xl">
@@ -4009,7 +4249,7 @@ export default function App() {
                   <button
                     onClick={() => {
                       setActiveTab('websites');
-                      setShowAddWebsiteModal(true);
+                      openAddWebsiteModal();
                     }}
                     className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 font-bold px-4 py-2 rounded-xl text-xs transition-all shadow-lg shadow-cyan-500/25 flex items-center gap-2 cursor-pointer"
                   >
@@ -4025,9 +4265,15 @@ export default function App() {
                 const activeCount = websites.filter((w) => w.status === 'active').length;
                 const activePct = websites.length > 0 ? Math.round((activeCount / websites.length) * 100) : 0;
                 const cpuPct = typeof hs.cpu_percent === 'number' ? hs.cpu_percent : 0;
+                const cpuAvg1h = typeof hs.cpu_avg_1h === 'number' ? hs.cpu_avg_1h : cpuPct;
+                const cpuAvg24h = typeof hs.cpu_avg_24h === 'number' ? hs.cpu_avg_24h : cpuAvg1h;
+                const cpuPeak24h = typeof hs.cpu_peak_24h === 'number' ? hs.cpu_peak_24h : cpuPct;
                 const ramUsed = typeof hs.ram_used_gb === 'number' ? hs.ram_used_gb : 0;
                 const ramTotal = typeof hs.ram_total_gb === 'number' ? hs.ram_total_gb : 0;
                 const ramPct = typeof hs.ram_percent === 'number' ? hs.ram_percent : 0;
+                const ramAvg1h = typeof hs.ram_avg_1h === 'number' ? hs.ram_avg_1h : ramPct;
+                const ramAvg24h = typeof hs.ram_avg_24h === 'number' ? hs.ram_avg_24h : ramAvg1h;
+                const ramAvgGB1h = typeof hs.ram_avg_gb_1h === 'number' ? hs.ram_avg_gb_1h : ramUsed;
                 const diskUsed = typeof hs.disk_used_gb === 'number' ? hs.disk_used_gb : 0;
                 const diskTotal = typeof hs.disk_total_gb === 'number' ? hs.disk_total_gb : 0;
                 const diskPct = typeof hs.disk_percent === 'number' ? hs.disk_percent : 0;
@@ -4074,6 +4320,14 @@ export default function App() {
                   <div className="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
                     <div className="bg-gradient-to-r from-cyan-500 to-indigo-500 h-full rounded-full" style={{ width: `${Math.min(100, cpuPct)}%` }}></div>
                   </div>
+                  <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] font-mono text-slate-400">
+                    <span>
+                      Avg 1h: <strong className="text-indigo-400">{cpuAvg1h.toFixed(1)}%</strong> · 24h: <strong className="text-slate-200">{cpuAvg24h.toFixed(1)}%</strong>
+                    </span>
+                    <span className="text-slate-400">
+                      Peak: <strong className="text-cyan-400">{cpuPeak24h.toFixed(1)}%</strong>
+                    </span>
+                  </div>
                 </div>
 
                 {/* Metric 3: RAM Memory Usage */}
@@ -4090,6 +4344,14 @@ export default function App() {
                   </div>
                   <div className="w-full bg-slate-950 rounded-full h-2 overflow-hidden border border-slate-800">
                     <div className="bg-emerald-500 h-full rounded-full" style={{ width: `${Math.min(100, ramPct)}%` }}></div>
+                  </div>
+                  <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] font-mono text-slate-400">
+                    <span>
+                      Avg 1h: <strong className="text-emerald-400">{ramAvgGB1h.toFixed(2)} GB</strong> ({ramAvg1h.toFixed(1)}%)
+                    </span>
+                    <span className="text-slate-400">
+                      24h Avg: <strong className="text-slate-200">{ramAvg24h.toFixed(1)}%</strong>
+                    </span>
                   </div>
                 </div>
 
@@ -4312,13 +4574,19 @@ export default function App() {
                   </div>
 
                   {/* Create Site Button */}
-                  <button
-                    onClick={() => openAddWebsiteModal()}
-                    className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 font-bold px-5 py-2.5 rounded-xl text-sm transition-all shadow-lg shadow-cyan-500/25 flex items-center gap-2 cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Create Website</span>
-                  </button>
+                  {canCreateWebsite && (
+                    <button
+                      onClick={() => openAddWebsiteModal()}
+                      disabled={siteLimitReached}
+                      title={siteLimitReached ? `Website limit reached (${websites.length}/${maxWebsitesLimit})` : 'Create Website'}
+                      className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold px-5 py-2.5 rounded-xl text-sm transition-all shadow-lg shadow-cyan-500/25 flex items-center gap-2 cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>
+                        Create Website{isScopedUser && maxWebsitesLimit > 0 ? ` (${websites.length}/${maxWebsitesLimit})` : ''}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -5813,38 +6081,15 @@ export default function App() {
 
           {/* FTP & FILES TAB */}
           {activeTab === 'ftp' && !activeManageSite && (
-            <div className="space-y-6">
-              <div>
-                <h2 className="text-2xl font-bold text-white flex items-center gap-3">
-                  <Folder className="w-7 h-7 text-amber-400" />
-                  <span>FTP Accounts & File Access</span>
-                </h2>
-                <p className="text-sm text-slate-400 mt-1">Manage isolated FTP accounts and directory permissions</p>
-              </div>
-
-              <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
-                <table className="w-full text-left text-xs font-mono">
-                  <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 uppercase tracking-wider">
-                    <tr>
-                      <th className="p-3.5">Username</th>
-                      <th className="p-3.5">Domain</th>
-                      <th className="p-3.5">Path</th>
-                      <th className="p-3.5">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/60 text-slate-200">
-                    {ftpAccounts.map((acc) => (
-                      <tr key={acc.id}>
-                        <td className="p-3.5 text-cyan-400 font-bold">{acc.username}</td>
-                        <td className="p-3.5 text-slate-300">{acc.domain_name}</td>
-                        <td className="p-3.5 text-slate-400">{acc.path}</td>
-                        <td className="p-3.5 text-emerald-400 font-bold">{acc.status.toUpperCase()}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+            <FTPAccountsTab
+              ftpAccounts={ftpAccounts}
+              ftpMeta={ftpMeta}
+              websites={websites}
+              onRefresh={fetchData}
+              getHeaders={getHeaders}
+              apiBase={API_BASE}
+              showToast={showToast}
+            />
           )}
 
           {/* EMAIL & WEBMAIL TAB */}
@@ -5860,6 +6105,7 @@ export default function App() {
               getHeaders={getHeaders}
               apiBase={API_BASE}
               showToast={showToast}
+              myAccess={myAccess}
             />
           )}
 
@@ -6066,158 +6312,45 @@ export default function App() {
               {/* SUB-TAB 1: TEAM MEMBERS */}
               {activeTeamSubTab === 'members' && (
                 <div className="space-y-4 animate-fade-in">
-                  <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
-                    <table className="w-full text-left text-xs font-mono">
-                      <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 uppercase tracking-wider">
-                        <tr>
-                          <th className="p-4">User</th>
-                          <th className="p-4">Role & RBAC</th>
-                          <th className="p-4">Permissions Scope</th>
-                          <th className="p-4">2FA Status</th>
-                          <th className="p-4">Account Status</th>
-                          <th className="p-4">Last Login</th>
-                          <th className="p-4 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/60 text-slate-200">
-                        {teamMembers.map((m) => (
-                          <tr key={m.id} className="hover:bg-slate-800/40 transition-colors">
-                            <td className="p-4">
-                              <div className="flex items-center gap-3">
-                                <div className="w-9 h-9 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-[11px] font-bold text-cyan-300">{(m.name || m.username || "?").slice(0, 2).toUpperCase()}</div>
-                                <div>
-                                  <p className="font-bold text-white text-sm">{m.name}</p>
-                                  <p className="text-[11px] text-slate-400">{m.email}</p>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="p-4">
-                              <span className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
-                                m.role === 'Owner'
-                                  ? 'bg-purple-500/10 text-purple-300 border-purple-500/30'
-                                  : m.role === 'DevOps Engineer'
-                                  ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/30'
-                                  : m.role === 'Database Manager'
-                                  ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
-                                  : 'bg-slate-800 text-slate-300 border-slate-700'
-                              }`}>
-                                {m.role}
-                              </span>
-                            </td>
-                            <td className="p-4 text-slate-300">
-                              <div className="flex flex-wrap gap-1">
-                                {m.permissions?.map((p: string) => (
-                                  <span key={p} className="bg-slate-950 text-slate-400 px-2 py-0.5 rounded text-[10px] border border-slate-800">
-                                    {p}
-                                  </span>
-                                ))}
-                              </div>
-                            </td>
-                            <td className="p-4">
-                              {m.two_factor_enabled ? (
-                                <span className="text-emerald-400 flex items-center gap-1 font-bold text-[11px]">
-                                  <CheckCircle2 className="w-3.5 h-3.5" /> 2FA Active
-                                </span>
-                              ) : (
-                                <span className="text-amber-400 flex items-center gap-1 text-[11px]">
-                                  <AlertTriangle className="w-3.5 h-3.5" /> Not Setup
-                                </span>
-                              )}
-                            </td>
-                            <td className="p-4">
-                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
-                                m.status === 'active'
-                                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                                  : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
-                              }`}>
-                                {m.status}
-                              </span>
-                            </td>
-                            <td className="p-4 text-slate-400 text-[11px]">
-                              {m.last_login}
-                            </td>
-                            <td className="p-4 text-right">
-                              <div className="flex items-center justify-end gap-2">
-                                <button
-                                  onClick={async () => {
-                                    const nextRole = prompt(`Enter new role for ${m.username} (admin, operator, developer, viewer):`, m.raw_role || 'developer');
-                                    if (!nextRole) return;
-                                    try {
-                                      const res = await fetch(`${API_BASE}/api/v1/team/members`, {
-                                        method: 'PUT',
-                                        headers: getHeaders(true),
-                                        body: JSON.stringify({ username: m.username, role: nextRole.trim().toLowerCase() }),
-                                      });
-                                      const d = await res.json().catch(() => ({}));
-                                      if (!res.ok) {
-                                        showToast(`Error: ${d.error || res.statusText}`);
-                                        return;
-                                      }
-                                      showToast(d.message || `Updated role for ${m.username}`);
-                                      fetchSecurityAndTeamData();
-                                    } catch (err: any) {
-                                      showToast(`Error updating role: ${err?.message || 'Network error'}`);
-                                    }
-                                  }}
-                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-all cursor-pointer text-xs"
-                                  title="Edit Role"
-                                >
-                                  Edit Role
-                                </button>
-                                <button
-                                  onClick={async () => {
-                                    const pw = prompt(`Set a new password for ${m.username} (min 8 chars, upper, lower, number):`);
-                                    if (!pw) return;
-                                    try {
-                                      const res = await fetch(`${API_BASE}/api/v1/team/members`, {
-                                        method: 'PUT',
-                                        headers: getHeaders(true),
-                                        body: JSON.stringify({ username: m.username, password: pw }),
-                                      });
-                                      const d = await res.json().catch(() => ({}));
-                                      showToast(res.ok ? (d.message || 'Password updated') : `Error: ${d.error || res.statusText}`);
-                                    } catch (err: any) {
-                                      showToast(`Error: ${err?.message || 'Network error'}`);
-                                    }
-                                  }}
-                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 transition-all cursor-pointer text-xs"
-                                  title="Reset Password"
-                                >
-                                  Reset Password
-                                </button>
-                                {m.username !== (profileUsername || loginUser) && (
-                                  <button
-                                    onClick={async () => {
-                                      if (!confirm(`Permanently remove user "${m.username}"?`)) return;
-                                      try {
-                                        const res = await fetch(`${API_BASE}/api/v1/team/members?username=${encodeURIComponent(m.username)}`, {
-                                          method: 'DELETE',
-                                          headers: getHeaders(),
-                                        });
-                                        const d = await res.json().catch(() => ({}));
-                                        if (!res.ok) {
-                                          showToast(`Error: ${d.error || res.statusText}`);
-                                          return;
-                                        }
-                                        showToast(d.message || `Removed ${m.username}`);
-                                        fetchSecurityAndTeamData();
-                                      } catch (err: any) {
-                                        showToast(`Error removing user: ${err?.message || 'Network error'}`);
-                                      }
-                                    }}
-                                    className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 border border-slate-800 hover:border-rose-500/30 transition-all cursor-pointer text-xs"
-                                    title="Revoke Access"
-                                  >
-                                    Revoke
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <TeamMembersTable
+                    members={teamMembers}
+                    currentUsername={profileUsername || loginUser}
+                    onEditRole={(m) => setRoleMember(m)}
+                    onEditAccess={(m) => setAccessMember(m)}
+                    onResetPassword={async (m) => {
+                      const pw = prompt(`Set a new password for ${m.username} (min 8 chars, upper, lower, number):`);
+                      if (!pw) return;
+                      try {
+                        const res = await fetch(`${API_BASE}/api/v1/team/members`, {
+                          method: 'PUT',
+                          headers: getHeaders(true),
+                          body: JSON.stringify({ username: m.username, password: pw }),
+                        });
+                        const d = await res.json().catch(() => ({}));
+                        showToast(res.ok ? (d.message || 'Password updated') : `Error: ${d.error || res.statusText}`);
+                      } catch (err: any) {
+                        showToast(`Error: ${err?.message || 'Network error'}`);
+                      }
+                    }}
+                    onRevokeMember={async (m) => {
+                      if (!confirm(`Permanently remove user "${m.username}"?`)) return;
+                      try {
+                        const res = await fetch(`${API_BASE}/api/v1/team/members?username=${encodeURIComponent(m.username)}`, {
+                          method: 'DELETE',
+                          headers: getHeaders(),
+                        });
+                        const d = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                          showToast(`Error: ${d.error || res.statusText}`);
+                          return;
+                        }
+                        showToast(d.message || `Removed ${m.username}`);
+                        fetchSecurityAndTeamData();
+                      } catch (err: any) {
+                        showToast(`Error removing user: ${err?.message || 'Network error'}`);
+                      }
+                    }}
+                  />
 
                   {teamInvitations.length > 0 && (
                     <div className="bg-slate-900/80 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
@@ -6654,6 +6787,26 @@ export default function App() {
                   </div>
                 </div>
               )}
+
+              <TeamRoleModal
+                open={!!roleMember}
+                member={roleMember}
+                isSelf={!!roleMember && roleMember.username === (profileUsername || loginUser)}
+                apiBase={API_BASE}
+                getHeaders={getHeaders}
+                onClose={() => setRoleMember(null)}
+                onSaved={() => fetchSecurityAndTeamData()}
+                showToast={showToast}
+              />
+              <TeamAccessModal
+                open={!!accessMember}
+                member={accessMember}
+                apiBase={API_BASE}
+                getHeaders={getHeaders}
+                onClose={() => setAccessMember(null)}
+                onSaved={() => fetchSecurityAndTeamData()}
+                showToast={showToast}
+              />
 
               {/* ADD TEAM MEMBER MODAL (password or invite) */}
               <TeamInviteModal
@@ -8432,27 +8585,36 @@ export default function App() {
                     <label className="text-xs font-semibold text-slate-300">Domain Name *</label>
                     {newDomain.trim() && (
                       <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded font-bold ${
-                        /^[a-z0-9]([a-z0-9.\-]*[a-z0-9])?$/i.test(newDomain.toLowerCase().trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, ''))
+                        isValidDomainName(newDomain)
                           ? 'text-emerald-400 bg-emerald-500/10 border border-emerald-500/20'
-                          : 'text-amber-400 bg-amber-500/10 border border-amber-500/20'
+                          : 'text-rose-400 bg-rose-500/10 border border-rose-500/20'
                       }`}>
-                        {/^[a-z0-9]([a-z0-9.\-]*[a-z0-9])?$/i.test(newDomain.toLowerCase().trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, ''))
-                          ? '✓ Valid Hostname'
-                          : '⚠ Invalid Format'}
+                        {isValidDomainName(newDomain)
+                          ? '✓ Valid Domain'
+                          : '⚠ Invalid Domain Format'}
                       </span>
                     )}
                   </div>
                   <input
                     type="text"
-                    placeholder="mycompany.com or mysite.local"
+                    placeholder="mycompany.com or app.mycompany.com"
                     required
                     value={newDomain}
                     onChange={(e) => setNewDomain(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-cyan-500"
+                    className={`w-full bg-slate-900 border rounded-xl px-3.5 py-2 text-xs font-mono text-white focus:outline-none ${
+                      newDomain.trim() && !isValidDomainName(newDomain)
+                        ? 'border-rose-500/70 focus:border-rose-400'
+                        : 'border-slate-800 focus:border-cyan-500'
+                    }`}
                   />
-                  {newDomain.trim() && (
+                  {newDomain.trim() && !isValidDomainName(newDomain) && (
+                    <p className="text-[10px] text-rose-400 mt-1">
+                      Enter a valid domain name with a TLD and no protocol or paths (e.g. <span className="font-mono">mysite.com</span> or <span className="font-mono">sub.mysite.com</span>).
+                    </p>
+                  )}
+                  {newDomain.trim() && isValidDomainName(newDomain) && (
                     <p className="text-[10px] text-slate-500 font-mono mt-1">
-                      Target Doc Root: <span className="text-cyan-400">/var/www/html/{newDomain.toLowerCase().trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '') || '—'}</span>
+                      Target Doc Root: <span className="text-cyan-400">/var/www/html/{newDomain.toLowerCase().trim()}</span>
                     </p>
                   )}
                 </div>
@@ -8481,6 +8643,150 @@ export default function App() {
                       onChange={(e) => setNewAppPort(parseInt(e.target.value) || 3000)}
                       className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3.5 py-2 text-xs font-mono text-white focus:outline-none"
                     />
+                  </div>
+                )}
+              </div>
+
+              {/* Deployment Source (Available for All Stacks) */}
+              <div className="space-y-3 bg-slate-950 p-4 rounded-xl border border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-xs text-cyan-400 flex items-center gap-1.5">
+                    <GitBranch className="w-3.5 h-3.5" /> Deployment Source
+                  </span>
+                  <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setNewDeployFromGit(false)}
+                      className={`px-2.5 py-1 rounded-md text-[10px] font-bold cursor-pointer transition-all ${
+                        !newDeployFromGit
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Fresh Setup
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewDeployFromGit(true)}
+                      className={`px-2.5 py-1 rounded-md text-[10px] font-bold cursor-pointer transition-all ${
+                        newDeployFromGit
+                          ? 'bg-cyan-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Deploy from Git
+                    </button>
+                  </div>
+                </div>
+
+                {newDeployFromGit && (
+                  <div className="bg-slate-900/70 border border-cyan-500/20 rounded-xl p-3.5 space-y-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-cyan-300 flex items-center gap-1.5">
+                        <GitBranch className="w-3.5 h-3.5" /> Git Repository Source
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400">GitHub • GitLab • Bitbucket</span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                      <div className="md:col-span-2">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-slate-400">Repository URL *</label>
+                          {newGitRepoUrl.trim() && (
+                            <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded font-bold ${
+                              isValidGitRepoUrl(newGitRepoUrl)
+                                ? 'text-emerald-400 bg-emerald-500/10 border border-emerald-500/20'
+                                : 'text-rose-400 bg-rose-500/10 border border-rose-500/20'
+                            }`}>
+                              {isValidGitRepoUrl(newGitRepoUrl) ? '✓ Valid URL' : '⚠ Invalid URL'}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          required={newDeployFromGit}
+                          placeholder="https://github.com/user/project.git or git@github.com:user/project.git"
+                          value={newGitRepoUrl}
+                          onChange={(e) => setNewGitRepoUrl(e.target.value)}
+                          className={`w-full bg-slate-950 border rounded-lg px-3 py-1.5 font-mono text-white outline-none ${
+                            newGitRepoUrl.trim() && !isValidGitRepoUrl(newGitRepoUrl)
+                              ? 'border-rose-500/70 focus:border-rose-400'
+                              : 'border-slate-800 focus:border-cyan-500'
+                          }`}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Branch</label>
+                        <input
+                          type="text"
+                          placeholder="main"
+                          value={newGitBranch}
+                          onChange={(e) => setNewGitBranch(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-lg px-3 py-1.5 font-mono text-cyan-400 outline-none"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-slate-400 mb-1">Repository Access</label>
+                        <select
+                          value={newGitAuthType}
+                          onChange={(e) => setNewGitAuthType(e.target.value as any)}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-white outline-none"
+                        >
+                          <option value="public">Public Repository</option>
+                          <option value="token">Private — HTTPS Access Token (PAT)</option>
+                          <option value="ssh">Private — Auto-Generate SSH Deploy Key</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Subdirectory (Optional)</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. backend (leave blank if root)"
+                          value={newGitSubdirectory}
+                          onChange={(e) => setNewGitSubdirectory(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 font-mono text-white outline-none"
+                        />
+                      </div>
+                    </div>
+                    {newGitAuthType === 'token' && (
+                      <div>
+                        <label className="block text-slate-400 mb-1">Personal Access Token (PAT) *</label>
+                        <input
+                          type="password"
+                          required={newDeployFromGit && newGitAuthType === 'token'}
+                          placeholder="ghp_xxxxxxxxxxxx or glpat-xxxxxxxxxxxx"
+                          value={newGitAccessToken}
+                          onChange={(e) => setNewGitAccessToken(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-lg px-3 py-1.5 font-mono text-white outline-none"
+                        />
+                      </div>
+                    )}
+                    {newGitAuthType === 'ssh' && (
+                      <div className="text-[10px] font-mono text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+                        An Ed25519 SSH Deploy Key will be generated automatically. Open the site&apos;s &quot;{newStack === 'laravel' ? 'Git & Laravel Deploy' : 'Git Deploy'}&quot; tab to copy the public key to your repo, then click Deploy Now.
+                      </div>
+                    )}
+                    <div className="flex flex-wrap gap-3 pt-1 text-[11px] text-slate-300">
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={newGitZeroDowntime} onChange={(e) => setNewGitZeroDowntime(e.target.checked)} className="accent-cyan-500" />
+                        Zero-Downtime Releases
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={newGitAutoDeploy} onChange={(e) => setNewGitAutoDeploy(e.target.checked)} className="accent-cyan-500" />
+                        Webhook Auto-Deploy
+                      </label>
+                      {newStack === 'laravel' && (
+                        <label className="flex items-center gap-1.5 cursor-pointer">
+                          <input type="checkbox" checked={newGitRunMigrations} onChange={(e) => setNewGitRunMigrations(e.target.checked)} className="accent-cyan-500" />
+                          Auto Migrate
+                        </label>
+                      )}
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input type="checkbox" checked={newGitRunNpmBuild} onChange={(e) => setNewGitRunNpmBuild(e.target.checked)} className="accent-cyan-500" />
+                        NPM / Vite Build
+                      </label>
+                    </div>
                   </div>
                 )}
               </div>
@@ -8591,9 +8897,6 @@ export default function App() {
                     <span className="font-bold text-xs text-cyan-400 flex items-center gap-1.5">
                       <span>⚡</span> Laravel App &amp; Database Configuration
                     </span>
-                    <span className="text-[10px] font-mono text-slate-400 bg-slate-900 px-2 py-0.5 rounded-md border border-slate-800">
-                      Auto-writes .env
-                    </span>
                   </div>
 
                   {/* App Name & APP_KEY */}
@@ -8683,11 +8986,24 @@ export default function App() {
               )}
 
               <div className="pt-3 flex gap-3">
-                <button type="button" onClick={() => setShowAddWebsiteModal(false)} className="flex-1 bg-slate-800 text-slate-300 font-semibold py-2.5 rounded-xl cursor-pointer">Cancel</button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetAddWebsiteForm();
+                    setShowAddWebsiteModal(false);
+                  }}
+                  className="flex-1 bg-slate-800 text-slate-300 font-semibold py-2.5 rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
                 <button
                   type="submit"
-                  disabled={isProvisioningWebsite}
-                  className="flex-1 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-bold py-2.5 rounded-xl cursor-pointer shadow-lg shadow-cyan-500/20 flex items-center justify-center gap-2"
+                  disabled={
+                    isProvisioningWebsite ||
+                    !isValidDomainName(newDomain) ||
+                    (newDeployFromGit && (!isValidGitRepoUrl(newGitRepoUrl) || (newGitAuthType === 'token' && !newGitAccessToken.trim())))
+                  }
+                  className="flex-1 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-bold py-2.5 rounded-xl cursor-pointer shadow-lg shadow-cyan-500/20 flex items-center justify-center gap-2"
                 >
                   <Sparkles className="w-4 h-4 text-slate-950" />
                   <span>🚀 Provision Website Host</span>
@@ -8751,20 +9067,21 @@ export default function App() {
 
             {/* Credentials Grid with 1-Click Copy */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {/* Admin Credentials */}
+              {/* Admin Credentials (WordPress) or Application Runtime (Laravel / Other) */}
+              {newlyCreatedSite.site_type === 'wordpress' ? (
               <div className="bg-slate-950/90 border border-slate-800 p-4 rounded-xl space-y-2.5">
                 <div className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center justify-between">
-                  <span>Admin Credentials</span>
+                  <span>WP Admin Credentials</span>
                   <span className="text-cyan-400 text-[10px] font-mono">{newlyCreatedSite.site_type.toUpperCase()}</span>
                 </div>
                 <div className="space-y-2 text-xs font-mono">
                   <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800 flex items-center justify-between">
                     <div>
                       <div className="text-[10px] text-slate-500">Username</div>
-                      <div className="text-slate-200 font-bold">{newlyCreatedSite.admin_user || 'admin_wp'}</div>
+                      <div className="text-slate-200 font-bold">{newlyCreatedSite.admin_user || 'wpadmin'}</div>
                     </div>
                     <button
-                      onClick={() => handleCopyText(newlyCreatedSite.admin_user || 'admin_wp', 'Admin User')}
+                      onClick={() => handleCopyText(newlyCreatedSite.admin_user || 'wpadmin', 'Admin User')}
                       className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer"
                     >
                       {copiedField === 'Admin User' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
@@ -8785,6 +9102,41 @@ export default function App() {
                   </div>
                 </div>
               </div>
+              ) : (
+              <div className="bg-slate-950/90 border border-slate-800 p-4 rounded-xl space-y-2.5">
+                <div className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center justify-between">
+                  <span>{newlyCreatedSite.site_type === 'laravel' ? 'Laravel Application' : 'Application Runtime'}</span>
+                  <span className="text-rose-400 text-[10px] font-mono">{newlyCreatedSite.site_type.toUpperCase()}</span>
+                </div>
+                <div className="space-y-2 text-xs font-mono">
+                  <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-slate-500">Document Root</div>
+                      <div className="text-slate-200 font-bold truncate">{newlyCreatedSite.document_root}</div>
+                    </div>
+                    <button
+                      onClick={() => handleCopyText(newlyCreatedSite.document_root, 'Document Root')}
+                      className="text-slate-400 hover:text-cyan-400 p-1 cursor-pointer shrink-0"
+                    >
+                      {copiedField === 'Document Root' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                    </button>
+                  </div>
+
+                  <div className="bg-slate-900 p-2.5 rounded-lg border border-slate-800 flex items-center justify-between">
+                    <div>
+                      <div className="text-[10px] text-slate-500">{newlyCreatedSite.site_type === 'laravel' ? 'Runtime & Storage' : 'Runtime'}</div>
+                      <div className="text-emerald-400 font-bold">
+                        {newlyCreatedSite.site_type === 'laravel'
+                          ? `PHP ${newlyCreatedSite.php_version || '8.3'}-FPM · storage:link ready`
+                          : newlyCreatedSite.php_version
+                            ? `PHP ${newlyCreatedSite.php_version}`
+                            : `Port ${newlyCreatedSite.app_port || 3000}`}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              )}
 
               {/* Database Credentials */}
               <div className="bg-slate-950/90 border border-slate-800 p-4 rounded-xl space-y-2.5">

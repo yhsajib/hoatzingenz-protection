@@ -35,5 +35,15 @@ func (h *APIHandler) HandleWebsitesMetricsSummary(w http.ResponseWriter, r *http
 		return
 	}
 	collector := services.GetSiteMetricsCollector()
-	writeJSON(w, http.StatusOK, map[string]interface{}{"data": collector.GetAllSiteSummaries()})
+	summaries := collector.GetAllSiteSummaries()
+	if sc := scopeFrom(r); sc != nil && !sc.Admin {
+		filtered := make(map[string]services.WebsiteMiniMetrics)
+		for dom, m := range summaries {
+			if sc.siteAllowed(dom) {
+				filtered[dom] = m
+			}
+		}
+		summaries = filtered
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"data": summaries})
 }
